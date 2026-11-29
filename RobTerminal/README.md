@@ -7,7 +7,53 @@ Splits beneath the current note, opens from any right-clicked folder, and can ru
 elevated **in a pane**.
 
 Each pane also has **Claude** and **Codex** chat views (v2.2.0): the same agents,
-with answers rendered as Markdown in a fixed chat-app style (v2.3.0).
+with answers rendered as Markdown in a fixed chat-app style (v2.3.0), a temporary
+**scratch note** and **side questions** about highlighted text (v2.4.0).
+
+---
+
+## Scratch note and side questions (v2.4.0)
+
+**Scratch note.** The note button in the chat header opens a temporary Markdown
+note beside the chat. Use it for notes you refine with the agent during one session.
+
+- **The agent sees it and can rewrite it.** While the note is open, every prompt
+  carries it. The full text goes when it changed since the agent last saw it;
+  otherwise a one-line "unchanged" marker goes instead. Ask *"put a summary in my
+  notes"* or *"make the notes shorter"*. The agent replies with the whole new note
+  in a ```` ```scratch ```` block. The note fills in live while that block streams.
+  The transcript shows a small *Updated the scratch note* card in place of the
+  block, and clicking the card puts that version back.
+- **Edit it yourself.** Double-click the note or use the pencil. Esc or clicking
+  away renders it. Every change is a version, and Undo/Redo step through them, so
+  an agent rewrite never loses your text.
+- **Add to it.** Use the list-plus button under any answer, highlight text and
+  click *Add to scratch*, or right-click a selection in a note and pick *Add
+  selection to scratch note*.
+- **Temporary.** Nothing is written to disk. Closing the note (or the pane) ends
+  it. A closed note can be brought back with the notice's *Undo*, or from the
+  *Restore* link in a new empty scratch note, until Obsidian quits. *Save as note*
+  writes a real note to your new-note folder.
+
+**Side questions.** Highlight text in an answer, the scratch note or a side chat,
+then click **Ask** on the pill that appears. In a note, right-click the selection
+and pick *Ask Claude about selection*, or run *Ask about the selected text*. A
+small chat opens beside the main one with the passage quoted.
+
+- With Claude, the first turn forks the main conversation (`--resume <id>
+  --fork-session`). The side chat knows the context, and nothing is added to the
+  main chat. For a note, the side chat gets the note's text instead.
+- Enter on an empty box asks *Explain this*. Esc closes the side chat. Side chats
+  are never saved.
+
+**Layout.** In a wide pane the scratch note and side question sit in a column on
+the right. In a narrow pane they sit above the chat, and when both are open the
+scratch note folds to its header (click a header to switch). Drag the column's edge
+to resize it; the size is remembered.
+
+Commands: *Show or hide the scratch note*, *Ask about the selected text (side
+question)*, *Add the selected text to the scratch note*. `/scratch` toggles the
+note from the composer.
 
 ---
 
@@ -252,3 +298,14 @@ Driven against a real ConPTY, no mocks below the plugin boundary:
 Verified by a human in live Obsidian (2026-08-15): psmux TUI opens in a pane, prefix
 chords create windows and splits, and `Ctrl+L` clears. Still not verified by
 automation: the UAC hop itself — it needs a human to approve the prompt.
+
+Scratch note and side questions (v2.4.0, 2026-11-28): 35 end-to-end checks in a
+separate Obsidian 1.15.1 instance, driven over the DevTools protocol with real mouse
+and keyboard input and real `claude -p` turns (Haiku). They cover: Claude rewriting
+the scratch note through a ```` ```scratch ```` block, Undo/Redo, the selection
+pill, a side question answered in a forked session while the main chat stays
+unchanged, the note right-click menu, the narrow and wide layouts, resizing,
+*Save as note*, and restoring a closed note. Ten unit checks cover the
+```` ```scratch ```` parser, including four-backtick fences that hold code blocks.
+Codex side questions were not run live; they take the no-fork path and get the
+quoted message as context.

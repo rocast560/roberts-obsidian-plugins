@@ -351,6 +351,7 @@ body.theme-light .robchat {
 }
 
 .robchat {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1 1 auto;
@@ -1239,6 +1240,501 @@ body.theme-light .robchat .robchat-code .token.deleted { color: #82071e; }
 
 @keyframes robchat-pulse {
   50% { opacity: 0.35; }
+}
+
+/* ---------------- side column: scratch note + side question ---------------- */
+
+.robchat-body {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.robchat-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.robchat-side {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 0 0 var(--robchat-side-w, 40%);
+  min-width: 250px;
+  max-width: 72%;
+  min-height: 0;
+  border-left: 1px solid var(--background-modifier-border);
+  background-color: var(--rc-surface);
+}
+
+.robchat-side-grip {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -3px;
+  z-index: 5;
+  width: 6px;
+  cursor: col-resize;
+  transition: background-color 0.12s;
+}
+
+.robchat-side-grip:hover,
+.robchat-side-grip.is-dragging {
+  background-color: var(--rc-border-strong);
+}
+
+.robchat-side-slot {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.robchat-side.has-both .robchat-side-sub {
+  flex-grow: 1.3;
+  border-top: 1px solid var(--rc-border-strong);
+}
+
+/* Narrow panes: the column sits on top of the conversation instead. */
+@container (max-width: 640px) {
+  .robchat-body {
+    flex-direction: column;
+  }
+
+  .robchat-side {
+    order: -1;
+    flex: 0 0 var(--robchat-side-h, 46%);
+    min-width: 0;
+    max-width: none;
+    min-height: 150px;
+    max-height: 80%;
+    border-left: none;
+    border-bottom: 1px solid var(--background-modifier-border);
+  }
+
+  .robchat-side-grip {
+    top: auto;
+    right: 0;
+    bottom: -3px;
+    left: 0;
+    width: auto;
+    height: 6px;
+    cursor: row-resize;
+  }
+
+  /* Scratch note and side question together: more room, and one of them folds
+     to its header (the side question wins; click a header to switch). */
+  .robchat-side.has-both {
+    flex-basis: max(var(--robchat-side-h, 46%), 62%);
+  }
+
+  .robchat-side.has-both:not(.focus-scratch) .robchat-side-slot:not(.robchat-side-sub),
+  .robchat-side.has-both.focus-scratch .robchat-side-sub {
+    flex: 0 0 auto;
+  }
+
+  .robchat-side.has-both:not(.focus-scratch) .robchat-scratch > :not(.robchat-pane-head),
+  .robchat-side.has-both.focus-scratch .robchat-sub > :not(.robchat-pane-head) {
+    display: none;
+  }
+
+  .robchat-side.has-both .robchat-pane-title {
+    cursor: pointer;
+  }
+
+  .robchat-side.has-both:not(.focus-scratch) .robchat-scratch .robchat-pane-title::after,
+  .robchat-side.has-both.focus-scratch .robchat-sub .robchat-pane-title::after {
+    content: "▸ show";
+    color: var(--text-faint);
+    font-size: 10.5px;
+    font-weight: 500;
+  }
+
+  .robchat-quote-text {
+    -webkit-line-clamp: 2;
+  }
+}
+
+/* shared pane header */
+
+.robchat-pane-head {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+  height: 32px;
+  padding: 0 4px 0 10px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  font-size: 12px;
+}
+
+.robchat-pane-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-normal);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.robchat-pane-icon {
+  display: flex;
+  flex: 0 0 auto;
+}
+
+.robchat-pane-icon .svg-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.robchat-pane-badge {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 0 6px;
+  border: 1px dashed var(--rc-border-strong);
+  border-radius: 8px;
+  color: var(--text-faint);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 15px;
+}
+
+.robchat-pane-head .robterm-btn.is-disabled {
+  opacity: 0.3;
+  pointer-events: none;
+}
+
+@container (max-width: 380px) {
+  .robchat-pane-badge {
+    display: none;
+  }
+}
+
+/* scratch note */
+
+.robchat-scratch {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.robchat-scratch.is-flash {
+  animation: robchat-flash 1.2s ease-out;
+}
+
+@keyframes robchat-flash {
+  from { box-shadow: inset 0 0 0 2px var(--rc-link); }
+  to { box-shadow: inset 0 0 0 2px transparent; }
+}
+
+.robchat-scratch-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.robchat-scratch-preview {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 16px 18px;
+  font-size: 14px;
+  line-height: 1.6;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.robchat-scratch.is-editing .robchat-scratch-preview,
+.robchat-scratch:not(.is-editing) .robchat-scratch-editor {
+  display: none;
+}
+
+.robchat-scratch-editor {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 0;
+  margin: 0;
+  padding: 12px 16px;
+  border: none !important;
+  border-radius: 0;
+  box-shadow: none !important;
+  background: transparent !important;
+  color: var(--text-normal);
+  font-family: var(--rc-mono);
+  font-size: 13px;
+  line-height: 1.6;
+  resize: none;
+  outline: none;
+}
+
+.robchat-scratch-editor::placeholder {
+  color: var(--text-faint);
+  line-height: 1.6;
+}
+
+.robchat-scratch-empty {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 20px;
+  color: var(--text-faint);
+  text-align: center;
+}
+
+.robchat-scratch-restore {
+  flex: 0 0 auto;
+  padding: 6px 16px 8px;
+  font-size: 12px;
+}
+
+.robchat-scratch-restore a,
+.robchat-scratch-empty a {
+  color: var(--rc-link);
+  cursor: pointer;
+}
+
+.robchat-scratch-restore-meta {
+  color: var(--text-faint);
+}
+
+.robchat-scratch-status {
+  flex: 0 0 auto;
+  padding: 3px 10px 4px;
+  border-top: 1px solid var(--background-modifier-border);
+  overflow: hidden;
+  color: var(--text-faint);
+  font-size: 10.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.robchat-scratch.is-streaming .robchat-scratch-status {
+  color: var(--text-muted);
+  animation: robchat-pulse 1.4s ease-in-out infinite;
+}
+
+.robchat-clickable-notice {
+  cursor: pointer;
+}
+
+/* the card an answer shows in place of its ```scratch block */
+
+.robchat-md .robchat-scard {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+  padding: 7px 8px 7px 11px;
+  border: 1px solid var(--rc-border);
+  border-radius: 10px;
+  background-color: var(--rc-surface);
+  font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.robchat-md .robchat-scard:hover {
+  border-color: var(--rc-border-strong);
+}
+
+.robchat-scard-icon {
+  display: flex;
+  color: var(--text-muted);
+}
+
+.robchat-scard-icon .svg-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.robchat-scard-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-weight: 600;
+}
+
+.robchat-scard-live {
+  display: none;
+}
+
+.robchat-msg.is-running .robchat-scard.is-open .robchat-scard-live {
+  display: inline;
+  animation: robchat-pulse 1.4s ease-in-out infinite;
+}
+
+.robchat-msg.is-running .robchat-scard.is-open .robchat-scard-done {
+  display: none;
+}
+
+.robchat-scard-meta {
+  flex: 0 0 auto;
+  color: var(--text-faint);
+  font-size: 12px;
+}
+
+.robchat-md .robchat-scard-open {
+  flex: 0 0 auto;
+  height: 24px;
+  padding: 0 10px;
+  border: 1px solid var(--rc-border-strong);
+  border-radius: 12px;
+  box-shadow: none;
+  background: transparent;
+  color: var(--text-normal);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.robchat-md .robchat-scard-open:hover {
+  background-color: var(--rc-hover);
+}
+
+/* "scratch note" tag on a message that carried it */
+
+.robchat-attach {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  margin-top: 2px;
+  color: var(--text-faint);
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.robchat-attach-icon {
+  display: flex;
+}
+
+.robchat-attach-icon .svg-icon {
+  width: 11px;
+  height: 11px;
+}
+
+/* selection pill: Ask / Add to scratch */
+
+.robchat-pill {
+  position: absolute;
+  z-index: 30;
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background-color: var(--rc-btn);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.35);
+}
+
+.robchat-pill button {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 7px;
+  box-shadow: none;
+  background: transparent;
+  color: var(--rc-btn-text);
+  font-family: var(--rc-font);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.robchat-pill button:hover {
+  background-color: rgba(127, 127, 127, 0.22);
+}
+
+.robchat-pill-icon {
+  display: flex;
+}
+
+.robchat-pill-icon .svg-icon {
+  width: 14px;
+  height: 14px;
+}
+
+/* side question */
+
+.robchat-sub {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  background-color: var(--rc-bg);
+}
+
+.robchat-quote {
+  flex: 0 0 auto;
+  margin: 8px 10px 2px;
+  padding: 6px 10px 7px;
+  border-left: 3px solid var(--rc-link);
+  border-radius: 0 8px 8px 0;
+  background-color: var(--rc-surface);
+  cursor: pointer;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.robchat-quote-src {
+  margin-bottom: 2px;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.robchat-quote-text {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+}
+
+.robchat-quote.is-expanded .robchat-quote-text {
+  display: block;
+  max-height: 40vh;
+  overflow-y: auto;
+  -webkit-line-clamp: unset;
+}
+
+.robchat-sub .robchat-scroll {
+  min-height: 60px;
+}
+
+.robchat-sub .robchat-msgs {
+  gap: 10px;
+  padding: 10px 12px 14px;
+}
+
+.robchat-sub .robchat-md,
+.robchat-sub .robchat-bubble {
+  font-size: 14px;
+}
+
+.robchat-sub .robchat-composer {
+  padding: 6px 8px 5px;
+}
+
+.robchat-sub-empty {
+  margin-top: 10px;
+  color: var(--text-faint);
+  font-size: 12px;
+  text-align: center;
 }
 
 /* ---------------- settings tab ---------------- */

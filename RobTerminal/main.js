@@ -76,6 +76,9 @@ const DEFAULT_SETTINGS = {
   codexSandbox: '',
   codexModel: '',
   chatInputHistory: [],
+  // Size of the side column (scratch note / side question), in % of the chat.
+  chatSideWidth: 40,
+  chatSideHeight: 46,
 
   // Voice input (speech-to-text server speaking the jarvis-voice stt protocol)
   sttPython: '',
@@ -1135,8 +1138,9 @@ const MD_EXTENSIONS = [
 ];
 
 const MD_RENDERER = {
-  code({ text, lang }) {
+  code({ text, lang, raw }) {
     const language = String(lang || '').trim().split(/\s+/)[0].toLowerCase();
+    if (language === 'scratch') return scratchCardHtml(text, raw);
     return '<div class="robchat-code"><div class="robchat-code-head"><span class="robchat-code-lang">' +
       escHtml(language || 'text') + '</span></div><pre><code>' + highlightCode(text, language) +
       '</code></pre></div>\n';
@@ -1235,6 +1239,151 @@ function decorateCodeBlocks(root) {
     table.replaceWith(wrap);
     wrap.appendChild(table);
   });
+  root.querySelectorAll('.robchat-scard-icon').forEach((el) => {
+    if (!el.firstChild) setIcon(el, SCRATCH_ICON);
+  });
+}
+
+/* ---------------- scratch note helpers ----------------
+ *
+ * The scratch note is a temporary Markdown note beside a chat. While it is
+ * open, every prompt carries it (in full when it changed since the agent last
+ * saw it), plus one rule: to change the note, answer with the whole new note
+ * in a ```scratch fenced block. The panel lifts that block into the note and
+ * the transcript shows a small card in its place.
+ */
+
+const SCRATCH_ICON = 'sticky-note';
+const ASK_ICON = 'message-circle';
+
+const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*scratch\b[^`]*$/i;
+const FENCE_CLOSE_RE = /^ {0,3}(`{3,}|~{3,})[ \t]*$/;
+
+/** Every ```scratch block in an answer: [{from, to, text, closed}] (line indexes). */
+function scratchBlocks(md) {
+  const lines = String(md || '').replace(/\r/g, '').split('\n');
+  const out = [];
+  for (let i = 0; i < lines.length; i++) {
+    const open = FENCE_OPEN_RE.exec(lines[i]);
+    if (!open) continue;
+    const fence = open[1];
+    const body = [];
+    let closed = false;
+    let j = i + 1;
+    for (; j < lines.length; j++) {
+      const close = FENCE_CLOSE_RE.exec(lines[j]);
+      if (close && close[1][0] === fence[0] && close[1].length >= fence.length) { closed = true; break; }
+      body.push(lines[j]);
+    }
+    out.push({ from: i, to: Math.min(j, lines.length - 1), text: body.join('\n'), closed });
+    i = j;
+  }
+  return out;
+}
+
+/** The last ```scratch block in an answer, or null. */
+function extractScratch(md) {
+  const blocks = scratchBlocks(md);
+  return blocks.length ? blocks[blocks.length - 1] : null;
+}
+
+/** An answer with its ```scratch blocks taken out. */
+function stripScratch(md) {
+  const blocks = scratchBlocks(md);
+  if (!blocks.length) return String(md || '');
+  const lines = String(md || '').replace(/\r/g, '').split('\n');
+  const keep = lines.filter((_, i) => !blocks.some((b) => i >= b.from && i <= b.to));
+  return keep.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+/** Fences text so that no backtick run inside it can close the fence. */
+function fenceFor(text, lang) {
+  let longest = 0;
+  for (const m of String(text).matchAll(/`+/g)) longest = Math.max(longest, m[0].length);
+  const ticks = '`'.repeat(Math.max(3, longest + 1));
+  return ticks + (lang || '') + '\n' + text + '\n' + ticks;
+}
+
+function scratchCardHtml(text, raw) {
+  const closed = /\n[ \t]*(`{3,}|~{3,})[ \t]*\n*$/.test(String(raw || ''));
+  const lines = String(text || '').split('\n').filter((l) => l.trim()).length;
+  return '<div class="robchat-scard' + (closed ? '' : ' is-open') + '" data-scratch="' + escHtml(text || '') + '">' +
+    '<span class="robchat-scard-icon"></span>' +
+    '<span class="robchat-scard-label"><span class="robchat-scard-live">Writing the scratch note…</span>' +
+    '<span class="robchat-scard-done">Updated the scratch note</span></span>' +
+    '<span class="robchat-scard-meta">' + lines + (lines === 1 ? ' line' : ' lines') + '</span>' +
+    '<button class="robchat-scard-open" aria-label="Show this version in the scratch note">Show</button></div>\n';
+}
+
+/** What a prompt carries while the scratch note is open. */
+function scratchPrompt(text, fresh) {
+  if (!fresh) {
+    return '<scratch-note status="unchanged">The scratch note is still open and unchanged since you last saw it. ' +
+      'Same rules: to change it, reply with the complete new note in one ```scratch block.</scratch-note>\n\n';
+  }
+  return [
+    '<scratch-note>',
+    'The user has a temporary scratch note open next to this chat: a working draft (notes, a summary, an outline) ' +
+      'that they refine with you during this session. It is not a file, and it is thrown away when they close it.',
+    '',
+    'Current content:',
+    text.trim() ? fenceFor(text, 'markdown') : '(empty)',
+    '',
+    'Rules:',
+    '- When the user asks you to write, add to, change, shorten, reorganise or clean up the notes (they may say ' +
+      '"scratch", "scratch note", "notes" or "pad"), reply with the COMPLETE updated note inside one fenced block ' +
+      'whose info string is `scratch`: a line with ```scratch, the note, then a line with ```. If the note itself ' +
+      'contains ``` fences, open and close the scratch block with four or more backticks instead.',
+    '- The plugin moves that block into the scratch note and shows only a small card in the chat, so keep any ' +
+      'comment outside the block and short.',
+    '- Never write the scratch note to a file and never use tools to edit it.',
+    '- If the request is not about the notes, answer normally and leave the scratch note alone.',
+    '</scratch-note>',
+    '',
+    '',
+  ].join('\n');
+}
+
+/** What the first prompt of a side question carries. */
+function quotePrompt(q, forked) {
+  const where = q.source === 'note'
+    ? 'in the note "' + q.path + '"' + (q.line ? ' (line ' + q.line + ')' : '')
+    : q.source === 'scratch' ? 'in the scratch note'
+      : forked ? 'in this conversation (just above)' : 'in a chat answer';
+  const out = [
+    'This is a side question. The user highlighted this passage ' + where + ':',
+    '',
+    '<highlighted>',
+    q.text,
+    '</highlighted>',
+    '',
+  ];
+  if (q.context && !forked) {
+    out.push('For context, the full ' + (q.source === 'note' ? 'note' : 'message') + ' it comes from:', '',
+      '<context>', clip(q.context, 12000), '</context>', '');
+  }
+  out.push('Answer the question below about the highlighted passage. Keep it focused, and fairly short unless they ask for more.',
+    '', 'Question: ');
+  return out.join('\n');
+}
+
+/** True when Claude Code has a saved session file for this id under this cwd. */
+function claudeSessionExists(cwd, id) {
+  if (!id || !cwd) return false;
+  const dir = String(cwd).replace(/[^a-zA-Z0-9]/g, '-');
+  return exists(nodePath.join(process.env.USERPROFILE || '', '.claude', 'projects', dir, id + '.jsonl'));
+}
+
+function wordCount(text) {
+  const m = String(text || '').match(/[^\s#>*_`|-]+/g);
+  return m ? m.length : 0;
+}
+
+/** Plain text of one chat message (answers without their scratch blocks). */
+function messageText(m) {
+  if (!m) return '';
+  if (m.role === 'user') return m.text || '';
+  return stripScratch((m.parts || []).filter((p) => p.kind === 'text').map((p) => p.text).join('\n\n'));
 }
 
 /* ---------------- chat storage ---------------- */
@@ -1494,11 +1643,18 @@ function resampleTo16k(f32, rate) {
  * so switching between them keeps both conversations (and any running turn).
  */
 class ChatPanel {
-  constructor(view, agentId, parentEl) {
+  /**
+   * @param {object} [opts]  {sub: true, host, quote} builds a side-question
+   *   chat (SubChat) inside `host`, the main panel that owns the side column.
+   */
+  constructor(view, agentId, parentEl, opts) {
     this.view = view;
     this.plugin = view.plugin;
     this.app = view.app;
     this.agent = AGENTS[agentId];
+    this.opts = opts || {};
+    this.isSub = !!this.opts.sub;
+    this.host = this.opts.host || this;
     this.chat = null;
     this.run = null;
     this.rec = null;
@@ -1506,11 +1662,22 @@ class ChatPanel {
     this.dirty = new Set();
     this.flushTimer = 0;
     this.tick = 0;
+    this.scratch = null; // ScratchPad, main panel only
+    this.sub = null; // SubChat, main panel only
+    this.scratchSeen = new Map(); // chat id -> scratch rev that chat's agent last saw
     this.build(parentEl);
+    this.setChat(this.initialChat());
+  }
 
-    const saved = view.chatIds && view.chatIds[agentId];
+  initialChat() {
+    const saved = this.view.chatIds && this.view.chatIds[this.agent.id];
     const loaded = saved ? this.plugin.chatStore.load(saved) : null;
-    this.setChat(loaded || this.blankChat());
+    return loaded || this.blankChat();
+  }
+
+  /** Saves the chat to disk; side questions are never saved. */
+  persist(chat) {
+    this.plugin.chatStore.save(chat);
   }
 
   blankChat() {
@@ -1543,31 +1710,60 @@ class ChatPanel {
     this.modelChip.addEventListener('click', (evt) => this.showModelMenu(evt));
     this.permChip = head.createEl('button', { cls: 'robchat-chip' });
     this.permChip.addEventListener('click', (evt) => this.showPermMenu(evt));
+    this.scratchBtn = head.createEl('button', {
+      cls: 'robterm-btn robchat-scratch-btn',
+      attr: { 'aria-label': 'Scratch note: temporary notes ' + this.agent.name + ' can write and refine (gone when you close it)' },
+    });
+    setIcon(this.scratchBtn, SCRATCH_ICON);
+    this.scratchBtn.addEventListener('click', () => this.toggleScratch());
     const newBtn = head.createEl('button', { cls: 'robterm-btn', attr: { 'aria-label': 'New chat' } });
     setIcon(newBtn, 'plus');
     newBtn.addEventListener('click', () => { this.newChat(); this.focus(); });
 
-    this.scrollEl = this.el.createDiv({ cls: 'robchat-scroll' });
+    // Body: the conversation, plus a side column for the scratch note and a
+    // side question. Wide panes put the column on the right, narrow ones on top.
+    this.bodyEl = this.el.createDiv({ cls: 'robchat-body' });
+    const s = this.plugin.settings;
+    this.bodyEl.style.setProperty('--robchat-side-w', (s.chatSideWidth || 40) + '%');
+    this.bodyEl.style.setProperty('--robchat-side-h', (s.chatSideHeight || 46) + '%');
+    this.mainEl = this.bodyEl.createDiv({ cls: 'robchat-main' });
+    this.scrollEl = this.mainEl.createDiv({ cls: 'robchat-scroll' });
     this.msgsEl = this.scrollEl.createDiv({ cls: 'robchat-msgs' });
     this.msgsEl.addEventListener('click', (evt) => this.onTranscriptClick(evt));
-    // Pinned to the bottom until the user scrolls up. While pinned, any growth
-    // (async Markdown, streaming, expanded cards) re-pins through the
-    // ResizeObserver. Auto-scrolls only ever move down, so any upward move is
-    // the user and releases the pin; reaching the bottom again re-pins.
+    this.setupScroll();
+    this.buildComposer(this.mainEl);
+    this.buildSide();
+    this.buildPill();
+  }
+
+  // Pinned to the bottom until the user scrolls up. While pinned, any growth
+  // (async Markdown, streaming, expanded cards) re-pins through the
+  // ResizeObserver. Auto-scrolls only ever move down, so any upward move is
+  // the user and releases the pin; reaching the bottom again re-pins.
+  setupScroll() {
     this.stuck = true;
     this.lastTop = 0;
     this.scrollEl.addEventListener('wheel', (evt) => {
       if (evt.deltaY < 0) this.stuck = false;
     }, { passive: true });
-    this.scrollEl.addEventListener('scroll', () => this.trackScroll());
+    this.scrollEl.addEventListener('scroll', () => {
+      this.trackScroll();
+      this.host.hidePill();
+    });
     this.growObserver = new ResizeObserver(() => { if (this.stuck) this.scrollToBottom(true); });
     this.growObserver.observe(this.msgsEl);
-
-    this.buildComposer();
   }
 
-  buildComposer() {
-    const wrap = this.el.createDiv({ cls: 'robchat-composer' });
+  composerPlaceholder() {
+    return 'Message ' + this.agent.name + '…';
+  }
+
+  composerHint() {
+    return 'Enter send · Shift+Enter newline · Esc stop · Ctrl+Shift+M terminal';
+  }
+
+  buildComposer(parent) {
+    const wrap = parent.createDiv({ cls: 'robchat-composer' });
     const row = wrap.createDiv({ cls: 'robchat-input-row' });
     row.createSpan({ cls: 'robchat-prompt', text: '❯' });
     this.input = row.createEl('textarea', {
@@ -1575,7 +1771,7 @@ class ChatPanel {
       attr: {
         rows: '1',
         spellcheck: 'false',
-        placeholder: 'Message ' + this.agent.name + '…',
+        placeholder: this.composerPlaceholder(),
       },
     });
     this.input.addEventListener('input', () => this.autosize());
@@ -1596,7 +1792,266 @@ class ChatPanel {
     const foot = wrap.createDiv({ cls: 'robchat-foot' });
     this.footLeft = foot.createSpan({ cls: 'robchat-foot-left' });
     foot.createDiv({ cls: 'robterm-spacer' });
-    foot.createSpan({ cls: 'robchat-foot-hint', text: 'Enter send · Shift+Enter newline · Esc stop · Ctrl+Shift+M terminal' });
+    foot.createSpan({ cls: 'robchat-foot-hint', text: this.composerHint() });
+  }
+
+  /* ---- side column: scratch note + side question ---- */
+
+  buildSide() {
+    this.sideEl = this.bodyEl.createDiv({ cls: 'robchat-side robchat-hidden' });
+    const grip = this.sideEl.createDiv({ cls: 'robchat-side-grip', attr: { 'aria-label': 'Drag to resize' } });
+    grip.addEventListener('pointerdown', (evt) => this.dragSide(evt, grip));
+    this.scratchSlot = this.sideEl.createDiv({ cls: 'robchat-side-slot robchat-hidden' });
+    this.subSlot = this.sideEl.createDiv({ cls: 'robchat-side-slot robchat-side-sub robchat-hidden' });
+  }
+
+  layoutSide() {
+    const hasScratch = !!this.scratch;
+    const hasSub = !!this.sub;
+    this.scratchSlot.toggleClass('robchat-hidden', !hasScratch);
+    this.subSlot.toggleClass('robchat-hidden', !hasSub);
+    this.sideEl.toggleClass('robchat-hidden', !hasScratch && !hasSub);
+    this.sideEl.toggleClass('has-both', hasScratch && hasSub);
+    this.scratchBtn.toggleClass('is-active', hasScratch);
+    if (this.stuck) this.scrollToBottom(true);
+  }
+
+  /** Resizes the side column: width when it sits on the right, height on top. */
+  dragSide(evt, grip) {
+    evt.preventDefault();
+    const stacked = getComputedStyle(this.bodyEl).flexDirection === 'column';
+    const box = this.bodyEl.getBoundingClientRect();
+    const s = this.plugin.settings;
+    grip.setPointerCapture(evt.pointerId);
+    grip.addClass('is-dragging');
+    const move = (e) => {
+      if (stacked) {
+        const pct = Math.round(Math.min(78, Math.max(18, ((e.clientY - box.top) / box.height) * 100)));
+        s.chatSideHeight = pct;
+        this.bodyEl.style.setProperty('--robchat-side-h', pct + '%');
+      } else {
+        const pct = Math.round(Math.min(72, Math.max(22, ((box.right - e.clientX) / box.width) * 100)));
+        s.chatSideWidth = pct;
+        this.bodyEl.style.setProperty('--robchat-side-w', pct + '%');
+      }
+    };
+    const up = () => {
+      grip.removeClass('is-dragging');
+      grip.removeEventListener('pointermove', move);
+      grip.removeEventListener('pointerup', up);
+      grip.removeEventListener('pointercancel', up);
+      this.plugin.saveSettingsSoon();
+    };
+    grip.addEventListener('pointermove', move);
+    grip.addEventListener('pointerup', up);
+    grip.addEventListener('pointercancel', up);
+  }
+
+  ensureScratch(initial) {
+    const host = this.host;
+    if (!host.scratch) {
+      host.scratch = new ScratchPad(host, host.scratchSlot, initial || '');
+      host.layoutSide();
+    }
+    return host.scratch;
+  }
+
+  toggleScratch() {
+    const host = this.host;
+    if (host.scratch) host.closeScratch();
+    else this.ensureScratch().focusIfEmpty();
+  }
+
+  /** Closes the scratch note. Its text stays restorable until Obsidian quits. */
+  closeScratch(quiet) {
+    const host = this.host;
+    const pad = host.scratch;
+    if (!pad) return;
+    pad.commitEditor();
+    const text = pad.text;
+    pad.dispose();
+    host.scratch = null;
+    host.scratchSlot.empty();
+    host.layoutSide();
+    if (!text.trim()) return;
+    this.plugin.stashScratch(text);
+    if (quiet) return;
+    const frag = document.createDocumentFragment();
+    frag.appendChild(document.createTextNode('Scratch note closed. '));
+    const undo = document.createElement('a');
+    undo.textContent = 'Undo';
+    undo.href = '#';
+    frag.appendChild(undo);
+    const notice = new Notice(frag, 7000);
+    undo.addEventListener('click', (evt) => {
+      evt.preventDefault();
+      notice.hide();
+      if (!host.el.isConnected) return;
+      this.plugin.takeStashedScratch(text);
+      const had = !!host.scratch;
+      const again = host.ensureScratch(had ? '' : text);
+      if (had) again.commit(text, 'restored');
+      again.setEditing(false);
+    });
+  }
+
+  /** A ```scratch card was clicked: show that version in the scratch note. */
+  showScratchVersion(text) {
+    const host = this.host;
+    const had = !!host.scratch;
+    const pad = host.ensureScratch(had ? '' : text);
+    if (had && pad.text.trimEnd() !== String(text).trimEnd()) {
+      pad.commitEditor();
+      pad.commit(text, 'restored');
+      new Notice('Scratch note set to that version. Undo in its toolbar brings back the newer one.', 5000);
+    }
+    pad.setEditing(false);
+    pad.flash();
+  }
+
+  /** Opens a side question about a highlighted passage (main panel only). */
+  askAbout(quote) {
+    const host = this.host;
+    if (host.sub) host.closeSub(true);
+    host.sub = new SubChat(host, host.subSlot, quote);
+    host.sideEl.removeClass('focus-scratch');
+    host.layoutSide();
+    window.setTimeout(() => { if (host.sub) host.sub.focus(); }, 30);
+    return host.sub;
+  }
+
+  closeSub(keepFocus) {
+    const host = this.host;
+    const sub = host.sub;
+    if (!sub) return;
+    sub.dispose();
+    sub.el.remove();
+    host.sub = null;
+    host.subSlot.empty();
+    host.layoutSide();
+    if (!keepFocus) host.focus();
+  }
+
+  /* ---- selection pill: highlight text, then Ask / Add to scratch ---- */
+
+  buildPill() {
+    this.pill = this.el.createDiv({ cls: 'robchat-pill robchat-hidden' });
+    const pillBtn = (icon, label, tip, fn) => {
+      const b = this.pill.createEl('button', { attr: { 'aria-label': tip } });
+      setIcon(b.createSpan({ cls: 'robchat-pill-icon' }), icon);
+      b.createSpan({ text: label });
+      // Keep the selection alive through the click.
+      b.addEventListener('mousedown', (evt) => evt.preventDefault());
+      b.addEventListener('click', (evt) => {
+        evt.preventDefault();
+        evt.stopPropagation();
+        fn();
+      });
+      return b;
+    };
+    this.pillAsk = pillBtn(ASK_ICON, 'Ask', 'Ask a side question about this', () => this.askFromSelection());
+    this.pillAdd = pillBtn(SCRATCH_ICON, 'Add to scratch', 'Add this to the scratch note', () => this.addSelectionToScratch());
+    const doc = this.el.ownerDocument || document;
+    this.view.registerDomEvent(doc, 'mouseup', (evt) => {
+      if (this.pill.contains(evt.target)) return;
+      window.setTimeout(() => this.updatePill(), 0);
+    });
+    this.view.registerDomEvent(doc, 'selectionchange', () => {
+      if (this.pill.hasClass('robchat-hidden')) return;
+      const sel = doc.getSelection();
+      if (!sel || sel.isCollapsed) this.hidePill();
+    });
+  }
+
+  hidePill() {
+    if (this.pill) this.pill.addClass('robchat-hidden');
+    this.pillSel = null;
+  }
+
+  /** Where a selection sits: the transcript, the side chat or the scratch preview. */
+  selectionZone(node) {
+    const el = node && (node.nodeType === 1 ? node : node.parentElement);
+    if (!el) return null;
+    if (this.msgsEl.contains(el)) return { kind: 'chat', panel: this };
+    if (this.sub && this.sub.msgsEl.contains(el)) return { kind: 'chat', panel: this.sub };
+    if (this.sub && this.sub.quoteEl && this.sub.quoteEl.contains(el)) return { kind: 'quote', panel: this.sub };
+    if (this.scratch && this.scratch.previewEl.contains(el)) return { kind: 'scratch' };
+    return null;
+  }
+
+  updatePill() {
+    if (!this.el.isConnected || this.el.hasClass('robchat-hidden')) return;
+    const doc = this.el.ownerDocument || document;
+    const sel = doc.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) { this.hidePill(); return; }
+    const text = sel.toString().trim();
+    const range = sel.getRangeAt(0);
+    const zone = text ? this.selectionZone(range.commonAncestorContainer) : null;
+    if (!zone) { this.hidePill(); return; }
+    this.pillSel = { text, zone, node: range.commonAncestorContainer };
+    this.pillAdd.toggleClass('robchat-hidden', zone.kind === 'scratch');
+    this.pill.removeClass('robchat-hidden');
+
+    const rects = Array.from(range.getClientRects()).filter((r) => r.width || r.height);
+    const first = rects[0] || range.getBoundingClientRect();
+    const last = rects[rects.length - 1] || first;
+    const box = this.el.getBoundingClientRect();
+    const pw = this.pill.offsetWidth;
+    const ph = this.pill.offsetHeight;
+    let left = last.right - box.left - pw / 2;
+    left = Math.max(6, Math.min(box.width - pw - 6, left));
+    let top = last.bottom - box.top + 6;
+    if (top + ph > box.height - 6) top = first.top - box.top - ph - 6;
+    top = Math.max(4, top);
+    this.pill.style.left = left + 'px';
+    this.pill.style.top = top + 'px';
+  }
+
+  askFromSelection() {
+    const s = this.pillSel;
+    this.hidePill();
+    if (!s) return;
+    let quote;
+    if (s.zone.kind === 'scratch') {
+      // The scratch note itself already rides along with every prompt.
+      quote = { text: s.text, source: 'scratch', label: 'From the scratch note', fork: true, context: '' };
+    } else if (s.zone.kind === 'quote') {
+      const q = s.zone.panel.opts.quote;
+      quote = Object.assign({}, q, { text: s.text });
+    } else {
+      const panel = s.zone.panel;
+      const msg = panel.messageForNode(s.node);
+      const who = msg && msg.role === 'user' ? 'your message' : (AGENTS[msg && msg.agent] || this.agent).name + '’s answer';
+      quote = {
+        text: s.text,
+        source: 'chat',
+        label: 'From ' + who + (panel.isSub ? ' (side chat)' : ''),
+        fork: panel === this,
+        context: messageText(msg),
+      };
+    }
+    const doc = this.el.ownerDocument || document;
+    const sel = doc.getSelection();
+    if (sel) sel.removeAllRanges();
+    this.askAbout(quote);
+  }
+
+  addSelectionToScratch() {
+    const s = this.pillSel;
+    this.hidePill();
+    if (!s) return;
+    const doc = this.el.ownerDocument || document;
+    const sel = doc.getSelection();
+    if (sel) sel.removeAllRanges();
+    this.ensureScratch().append(s.text, 'you');
+  }
+
+  /** The chat message whose row contains a DOM node. */
+  messageForNode(node) {
+    const el = node && (node.nodeType === 1 ? node : node.parentElement);
+    const row = el && el.closest('.robchat-msg');
+    if (!row || !this.chat) return null;
+    return this.chat.messages.find((m) => m._el === row) || null;
   }
 
   show(visible) {
@@ -1617,13 +2072,13 @@ class ChatPanel {
 
   setChat(chat) {
     this.chat = chat;
-    this.view.chatIds[this.agent.id] = chat.id;
+    if (!this.isSub) this.view.chatIds[this.agent.id] = chat.id;
     this.msgsEl.empty();
     if (!chat.messages.length) this.renderEmpty();
     for (const m of chat.messages) this.renderMessage(m);
     this.updateHeader();
     this.scrollToBottom(true);
-    this.view.requestSave();
+    if (!this.isSub) this.view.requestSave();
   }
 
   newChat() {
@@ -1713,13 +2168,13 @@ class ChatPanel {
   setModel(value) {
     this.chat.model = value;
     this.updateHeader();
-    this.plugin.chatStore.save(this.chat);
+    this.persist(this.chat);
   }
 
   setPerm(value) {
     this.chat.perm = value;
     this.updateHeader();
-    this.plugin.chatStore.save(this.chat);
+    this.persist(this.chat);
   }
 
   /* ---- composer ---- */
@@ -1813,13 +2268,26 @@ class ChatPanel {
             ? 'Permission mode: ' + CLAUDE_PERMISSIONS.map((p) => '`' + p[0] + '`').join(', ')
             : 'Sandbox: ' + CODEX_SANDBOXES.filter((p) => p[0]).map((p) => '`' + p[0] + '`').join(', ')) + ' |',
           '| `/cd <dir>` | New chat in another directory |',
+          '| `/scratch` | Show or hide the scratch note |',
           '| `/terminal`, `/claude`, `/codex` | Switch view |',
           '| `/drawer` | Show or hide the live terminal under the chat |',
           '| `/stop` | Stop the running turn |',
           '| `!<command>` | Run a command in the real terminal |',
           '',
           'Any other `/command` is passed to ' + this.agent.name + ' as-is.',
+          '',
+          '**Scratch note.** A temporary note beside the chat. ' + this.agent.name + ' sees it while it is open and ' +
+            'rewrites it when you ask ("add that to my notes", "make the notes shorter"). Edit it yourself too; ' +
+            'Undo steps back through versions. It is gone when you close it, unless you click *Save as note*.',
+          '',
+          '**Side questions.** Highlight text in an answer, the scratch note or a note (right-click → *Ask about ' +
+            'selection*), then click **Ask**. A small side chat opens with the passage quoted, branched from this ' +
+            'conversation, so the main chat stays clean.',
         ].join('\n'));
+        return true;
+      case 'scratch':
+      case 'notes':
+        this.toggleScratch();
         return true;
       case 'new':
       case 'clear':
@@ -1886,14 +2354,30 @@ class ChatPanel {
     return args;
   }
 
+  /** What actually goes to the CLI: the typed text plus any scratch context. */
+  buildPrompt(text, chat) {
+    return this.scratchContext(chat) + text;
+  }
+
+  scratchContext(chat) {
+    const pad = this.host.scratch;
+    if (!pad) return '';
+    pad.commitEditor();
+    const fresh = !chat.sessionId || this.scratchSeen.get(chat.id) !== pad.rev;
+    this.scratchSeen.set(chat.id, pad.rev);
+    return scratchPrompt(pad.text, fresh);
+  }
+
   send(text) {
     const chat = this.chat;
     const s = this.plugin.settings;
+    if (!chat.cwd) chat.cwd = this.view.cwd;
+    const prompt = this.buildPrompt(text, chat);
     if (!chat.messages.length) this.msgsEl.empty();
     if (!chat.title) chat.title = text.replace(/\s+/g, ' ').slice(0, 60);
-    if (!chat.cwd) chat.cwd = this.view.cwd;
 
     const user = { role: 'user', text, ts: Date.now() };
+    if (this.host.scratch) user.scratch = true;
     chat.messages.push(user);
     this.renderMessage(user);
 
@@ -1905,7 +2389,14 @@ class ChatPanel {
 
     const exe = findAgentExe(this.agent.id, this.agent.id === 'claude' ? s.claudePath : s.codexPath);
     const builder = new TurnBuilder(turn, {
-      onChange: (part, isNew) => (isNew ? this.appendPart(turn, part) : this.markDirty(part)),
+      onChange: (part, isNew) => {
+        if (isNew) {
+          part._live = true;
+          this.appendPart(turn, part);
+        } else {
+          this.markDirty(part);
+        }
+      },
       onSession: (id) => {
         if (id && chat.sessionId !== id) {
           chat.sessionId = id;
@@ -1925,20 +2416,50 @@ class ChatPanel {
       exe,
       args: this.buildArgs(chat),
       cwd: chat.cwd,
-      prompt: text,
+      prompt,
       onEvent: (ev) => (this.agent.id === 'claude' ? builder.claude(ev) : builder.codex(ev)),
       onExit: (code, stderr, stopped) => {
         builder.finish(code, stderr, stopped);
         if (this.run === run) this.run = null;
         this.setRunning(false);
         this.finishTurn(turn);
-        this.plugin.chatStore.save(chat);
+        this.applyScratch(turn, chat);
+        this.persist(chat);
       },
     });
     this.run = run;
     this.setRunning(true);
-    this.plugin.chatStore.save(chat);
+    this.persist(chat);
     run.start();
+  }
+
+  /** While an answer streams a ```scratch block, show it live in the scratch note. */
+  streamScratch(part) {
+    if (!/```|~~~/.test(part.text || '')) return;
+    const found = extractScratch(part.text);
+    if (!found) return;
+    this.ensureScratch().stream(found.text, this.agent.name);
+  }
+
+  /** End of a turn: the answer's last ```scratch block becomes the scratch note. */
+  applyScratch(turn, chat) {
+    let found = null;
+    for (const p of turn.parts) {
+      if (p.kind !== 'text') continue;
+      const f = extractScratch(p.text);
+      if (f) found = f;
+    }
+    const pad = this.host.scratch;
+    // A block cut off by Stop or an error is not a finished note.
+    if (!found || (!found.closed && turn.status !== 'done')) {
+      if (pad) pad.endStream();
+      return;
+    }
+    const target = this.ensureScratch();
+    target.commitEditor();
+    target.endStream();
+    target.commit(found.text.replace(/\s+$/, ''), this.agent.name);
+    this.scratchSeen.set(chat.id, target.rev);
   }
 
   stop() {
@@ -1966,6 +2487,8 @@ class ChatPanel {
     const tips = box.createDiv({ cls: 'robchat-empty-tips' });
     for (const t of [
       'Answers render as Markdown: code blocks, tables, lists.',
+      'The note button (top right) opens a scratch note ' + this.agent.name + ' can write and refine.',
+      'Highlight any text, then Ask, for a side question that keeps this chat clean.',
       '!git status runs in the real terminal under the chat.',
       '/help lists chat commands. Ctrl+Shift+M flips to the plain terminal.',
     ]) tips.createDiv({ text: t });
@@ -1976,7 +2499,13 @@ class ChatPanel {
       const row = this.msgsEl.createDiv({ cls: 'robchat-msg robchat-user' });
       const bubble = row.createDiv({ cls: 'robchat-bubble' });
       bubble.setText(m.text);
+      if (m.scratch) {
+        const tag = bubble.createDiv({ cls: 'robchat-attach', attr: { 'aria-label': 'The scratch note was sent with this message' } });
+        setIcon(tag.createSpan({ cls: 'robchat-attach-icon' }), SCRATCH_ICON);
+        tag.createSpan({ text: 'scratch note' });
+      }
       this.addCopy(row, () => m.text);
+      m._el = row;
       return row;
     }
     const row = this.msgsEl.createDiv({ cls: 'robchat-msg robchat-assistant' });
@@ -2011,6 +2540,7 @@ class ChatPanel {
   appendPart(turn, part) {
     if (!turn._partsEl) return;
     this.renderPart(turn, part);
+    if (part.kind === 'text' && part._live) this.streamScratch(part);
     this.updateWorking();
     if (this.stuck) this.scrollToBottom(true);
   }
@@ -2115,6 +2645,7 @@ class ChatPanel {
       case 'text':
       case 'todo':
         if (part._el) this.renderText(part);
+        if (part.kind === 'text' && part._live) this.streamScratch(part);
         break;
       case 'thinking':
       case 'error':
@@ -2156,6 +2687,20 @@ class ChatPanel {
     if (turn.model) bits.push(turn.model);
     turn._footEl.createSpan({ cls: 'robchat-meta', text: bits.join(' · ') });
     this.addCopy(turn._footEl, () => turn.parts.filter((p) => p.kind === 'text').map((p) => p.text).join('\n\n'));
+    const answer = messageText(turn);
+    if (answer.trim()) {
+      const add = turn._footEl.createEl('button', {
+        cls: 'robchat-msg-copy robchat-msg-scratch',
+        attr: { 'aria-label': 'Add this answer to the scratch note' },
+      });
+      setIcon(add, 'list-plus');
+      add.addEventListener('click', (evt) => {
+        evt.preventDefault();
+        this.ensureScratch().append(messageText(turn), this.agent.name);
+        setIcon(add, 'check');
+        window.setTimeout(() => setIcon(add, 'list-plus'), 1200);
+      });
+    }
   }
 
   /** A local, unsaved message from the plugin itself (help, confirmations). */
@@ -2186,6 +2731,12 @@ class ChatPanel {
   }
 
   onTranscriptClick(evt) {
+    const card = evt.target && evt.target.closest && evt.target.closest('.robchat-scard');
+    if (card) {
+      evt.preventDefault();
+      this.showScratchVersion(card.getAttribute('data-scratch') || '');
+      return;
+    }
     const a = evt.target && evt.target.closest && evt.target.closest('a.internal-link');
     if (!a) return;
     evt.preventDefault();
@@ -2308,7 +2859,451 @@ class ChatPanel {
     window.clearInterval(this.tick);
     window.clearTimeout(this.flushTimer);
     window.cancelAnimationFrame(this.levelRaf);
+    if (this.sub) { this.sub.dispose(); this.sub = null; }
+    // Closing the pane ends the scratch note; keep it restorable for this session.
+    if (this.scratch) {
+      this.scratch.commitEditor();
+      if (this.scratch.text.trim()) this.plugin.stashScratch(this.scratch.text);
+      this.scratch.dispose();
+      this.scratch = null;
+    }
     this.plugin.chatStore.flush(true);
+  }
+}
+
+/* ---------------- scratch note ---------------- */
+
+/**
+ * The temporary note beside a chat. Lives in memory only: every change is a
+ * revision (Undo/Redo walk them), and closing it ends it, apart from a short
+ * in-memory stash so an accidental close can be undone. "Save as note" turns
+ * it into a real note in the vault.
+ */
+class ScratchPad {
+  constructor(panel, parentEl, initial) {
+    this.panel = panel;
+    this.plugin = panel.plugin;
+    this.app = panel.app;
+    this.revs = [{ text: initial || '', by: initial ? 'restored' : 'start', ts: Date.now() }];
+    this.idx = 0;
+    this.rev = 0; // bumps on every change; the chat resends the note when it moved
+    this.editing = false;
+    this.streaming = false;
+    this.renderSeq = 0;
+    this.build(parentEl);
+    this.setEditing(!initial, false);
+  }
+
+  get text() {
+    return this.revs[this.idx].text;
+  }
+
+  build(parentEl) {
+    const name = this.panel.agent.name;
+    this.el = parentEl.createDiv({ cls: 'robchat-scratch' });
+    const head = this.el.createDiv({ cls: 'robchat-pane-head' });
+    const title = head.createDiv({ cls: 'robchat-pane-title' });
+    // In a narrow pane with a side question open, one of the two is folded.
+    title.addEventListener('click', () => this.panel.sideEl.addClass('focus-scratch'));
+    setIcon(title.createSpan({ cls: 'robchat-pane-icon' }), SCRATCH_ICON);
+    title.createSpan({ text: 'Scratch note' });
+    title.createSpan({
+      cls: 'robchat-pane-badge',
+      text: 'temporary',
+      attr: { 'aria-label': 'Not saved anywhere: it disappears when you close it. Save as note keeps a copy.' },
+    });
+    head.createDiv({ cls: 'robterm-spacer' });
+    const btn = (icon, tip, fn) => {
+      const b = head.createEl('button', { cls: 'robterm-btn', attr: { 'aria-label': tip } });
+      setIcon(b, icon);
+      b.addEventListener('mousedown', (evt) => evt.preventDefault()); // keep the editor's focus and caret
+      b.addEventListener('click', (evt) => { evt.preventDefault(); fn(); });
+      return b;
+    };
+    this.undoBtn = btn('undo-2', 'Undo: back to the previous version', () => this.undo());
+    this.redoBtn = btn('redo-2', 'Redo', () => this.redo());
+    this.editBtn = btn('pencil', 'Edit', () => this.setEditing(!this.editing, true));
+    btn('copy', 'Copy as Markdown', () => {
+      this.commitEditor();
+      navigator.clipboard.writeText(this.text);
+      new Notice('Scratch note copied.');
+    });
+    btn('file-plus', 'Save as a note in the vault (keeps a copy)', () => this.saveAsNote());
+    btn('x', 'Close the scratch note (it is thrown away)', () => this.panel.closeScratch());
+
+    this.bodyEl = this.el.createDiv({ cls: 'robchat-scratch-body' });
+    this.previewEl = this.bodyEl.createDiv({ cls: 'robchat-scratch-preview robchat-md' });
+    this.previewEl.addEventListener('dblclick', () => {
+      if (!this.streaming) this.setEditing(true, true);
+    });
+    this.previewEl.addEventListener('click', (evt) => {
+      if (evt.target.closest && evt.target.closest('.robchat-scratch-start')) {
+        evt.preventDefault();
+        this.setEditing(true, true);
+        return;
+      }
+      this.panel.onTranscriptClick(evt);
+    });
+    this.previewEl.addEventListener('scroll', () => this.panel.hidePill());
+
+    this.editorEl = this.bodyEl.createEl('textarea', {
+      cls: 'robchat-scratch-editor',
+      attr: {
+        spellcheck: 'true',
+        placeholder: [
+          'Temporary notes for this session (Markdown).',
+          '',
+          '• Type here, or ask ' + name + ': "put a summary of this in my notes".',
+          '• ' + name + ' sees this note while it is open and rewrites it when you ask.',
+          '• Use the list-plus button under an answer, or highlight text, to add to it.',
+          '',
+          'It disappears when you close it. Save as note keeps a copy.',
+        ].join('\n'),
+      },
+    });
+    this.editorEl.addEventListener('keydown', (evt) => {
+      evt.stopPropagation();
+      if (evt.key === 'Escape' && !evt.isComposing) {
+        evt.preventDefault();
+        this.setEditing(false);
+        this.panel.focus();
+      }
+    });
+    this.editorEl.addEventListener('blur', (evt) => {
+      if (!this.editing) return;
+      this.commitEditor();
+      // Moving to another field shows the rendered note; leaving the window keeps editing.
+      if (evt.relatedTarget && this.text.trim()) this.setEditing(false);
+    });
+
+    this.restoreEl = this.bodyEl.createDiv({ cls: 'robchat-scratch-restore robchat-hidden' });
+    this.statusEl = this.el.createDiv({ cls: 'robchat-scratch-status' });
+  }
+
+  /* ---- revisions ---- */
+
+  commit(text, by) {
+    text = String(text == null ? '' : text);
+    if (text === this.text) return false;
+    this.revs = this.revs.slice(0, this.idx + 1);
+    this.revs.push({ text, by: by || 'you', ts: Date.now() });
+    if (this.revs.length > 200) this.revs.shift();
+    this.idx = this.revs.length - 1;
+    this.rev += 1;
+    // Changes from elsewhere show rendered (the typed text is already a revision).
+    if (by !== 'you') this.editing = false;
+    this.render();
+    if (by !== 'you') this.flash();
+    return true;
+  }
+
+  append(text, by) {
+    this.commitEditor();
+    const add = String(text || '').trim();
+    if (!add) return;
+    const cur = this.text.replace(/\s+$/, '');
+    this.commit(cur ? cur + '\n\n' + add : add, by === 'you' ? 'added' : by);
+    this.scrollPreviewToEnd();
+  }
+
+  undo() {
+    this.commitEditor();
+    if (this.idx === 0) return;
+    this.idx -= 1;
+    this.rev += 1;
+    this.render();
+  }
+
+  redo() {
+    if (this.idx >= this.revs.length - 1) return;
+    this.idx += 1;
+    this.rev += 1;
+    this.render();
+  }
+
+  /** Saves what is typed in the editor as a revision (before every prompt, too). */
+  commitEditor() {
+    if (!this.editing || !this.editorEl) return;
+    const v = this.editorEl.value;
+    if (v !== this.text) this.commit(v, 'you');
+  }
+
+  isFocused() {
+    const doc = this.el.ownerDocument || document;
+    return doc.activeElement === this.editorEl;
+  }
+
+  /* ---- live writing from an answer ---- */
+
+  stream(text, who) {
+    // Never type over the user: their edit is kept, the answer lands after the turn.
+    if (this.editing && this.isFocused()) return;
+    if (this.editing) this.setEditing(false);
+    if (!this.streaming) {
+      this.streaming = true;
+      this.el.addClass('is-streaming');
+    }
+    this.statusEl.setText(who + ' is writing the scratch note…');
+    this.renderPreview(text);
+    this.scrollPreviewToEnd();
+  }
+
+  endStream() {
+    if (!this.streaming) return;
+    this.streaming = false;
+    this.el.removeClass('is-streaming');
+    this.render();
+  }
+
+  /* ---- view ---- */
+
+  setEditing(on, focus) {
+    if (!on) this.commitEditor();
+    this.editing = !!on;
+    this.panel.hidePill();
+    if (on) this.editorEl.value = this.text;
+    this.render();
+    if (on && focus) {
+      this.editorEl.focus();
+      const end = this.editorEl.value.length;
+      this.editorEl.setSelectionRange(end, end);
+    }
+  }
+
+  focusIfEmpty() {
+    if (!this.text.trim()) this.setEditing(true, true);
+    else this.flash();
+  }
+
+  render() {
+    this.el.toggleClass('is-editing', this.editing);
+    if (this.editing) {
+      if (this.editorEl.value !== this.text) this.editorEl.value = this.text;
+    } else if (!this.streaming) {
+      this.renderPreview(this.text);
+    }
+    this.updateChrome();
+  }
+
+  async renderPreview(text) {
+    const seq = ++this.renderSeq;
+    if (!String(text).trim()) {
+      this.previewEl.empty();
+      const empty = this.previewEl.createDiv({ cls: 'robchat-scratch-empty' });
+      empty.createDiv({ text: 'The scratch note is empty.' });
+      empty.createEl('a', { cls: 'robchat-scratch-start', text: 'Start typing', attr: { href: '#' } });
+      return;
+    }
+    const tmp = document.createElement('div');
+    try {
+      await renderMd(this.plugin.pluginDir(), text, tmp);
+    } catch (_) {
+      tmp.setText(text);
+    }
+    if (seq !== this.renderSeq) return;
+    decorateCodeBlocks(tmp);
+    this.previewEl.replaceChildren(...Array.from(tmp.childNodes));
+    if (this.wantEnd) {
+      this.wantEnd = false;
+      this.previewEl.scrollTop = this.previewEl.scrollHeight;
+    }
+  }
+
+  /** Scrolls the preview to the end once the pending render lands. */
+  scrollPreviewToEnd() {
+    this.wantEnd = true;
+  }
+
+  updateChrome() {
+    this.undoBtn.toggleClass('is-disabled', this.idx === 0);
+    this.redoBtn.toggleClass('is-disabled', this.idx >= this.revs.length - 1);
+    this.editBtn.empty();
+    setIcon(this.editBtn, this.editing ? 'check' : 'pencil');
+    this.editBtn.setAttribute('aria-label', this.editing ? 'Done editing (Esc)' : 'Edit (or double-click the note)');
+    this.editBtn.toggleClass('is-active', this.editing);
+
+    if (!this.streaming) {
+      const r = this.revs[this.idx];
+      const words = wordCount(this.text);
+      const bits = [words + (words === 1 ? ' word' : ' words')];
+      const who = { you: 'edited by you', added: 'added by you', restored: 'restored', start: '' }[r.by];
+      const label = who === undefined ? 'written by ' + r.by : who;
+      if (label) bits.push(label + ' ' + relTime(r.ts));
+      if (this.revs.length > 1) bits.push('version ' + (this.idx + 1) + ' of ' + this.revs.length);
+      bits.push('gone when closed');
+      this.statusEl.setText(bits.join(' · '));
+    }
+
+    const stash = this.plugin.lastStashedScratch();
+    const showRestore = !this.text.trim() && !!stash;
+    this.restoreEl.toggleClass('robchat-hidden', !showRestore);
+    this.restoreEl.empty();
+    if (showRestore) {
+      const a = this.restoreEl.createEl('a', { text: 'Restore the scratch note you closed ' + relTime(stash.ts), attr: { href: '#' } });
+      this.restoreEl.createSpan({ cls: 'robchat-scratch-restore-meta', text: ' (' + wordCount(stash.text) + ' words)' });
+      a.addEventListener('mousedown', (evt) => evt.preventDefault());
+      a.addEventListener('click', (evt) => {
+        evt.preventDefault();
+        this.plugin.takeStashedScratch(stash.text);
+        this.editing = false;
+        this.commit(stash.text, 'restored');
+      });
+    }
+  }
+
+  flash() {
+    this.el.removeClass('is-flash');
+    void this.el.offsetWidth; // restart the animation
+    this.el.addClass('is-flash');
+  }
+
+  async saveAsNote() {
+    this.commitEditor();
+    const text = this.text;
+    if (!text.trim()) { new Notice('The scratch note is empty.'); return; }
+    const d = new Date();
+    const pad2 = (n) => String(n).padStart(2, '0');
+    const stamp = d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + pad2(d.getMinutes());
+    const heading = /^#{1,6}\s+(.+)$/m.exec(text);
+    const base = ((heading ? heading[1] : '') || 'Scratch note ' + stamp)
+      .replace(/[\\/:*?"<>|#^[\]]/g, '').replace(/\s+/g, ' ').trim().slice(0, 80) || 'Scratch note ' + stamp;
+    try {
+      const active = this.app.workspace.getActiveFile();
+      const folder = this.app.fileManager.getNewFileParent(active ? active.path : '');
+      const dir = folder && folder.path && folder.path !== '/' ? folder.path + '/' : '';
+      let path = dir + base + '.md';
+      for (let n = 2; this.app.vault.getAbstractFileByPath(path); n++) path = dir + base + ' ' + n + '.md';
+      const file = await this.app.vault.create(path, text);
+      const notice = new Notice('Saved the scratch note as "' + file.path + '". Click to open it.', 8000);
+      const el = notice.noticeEl || notice.messageEl;
+      if (el) {
+        el.addClass('robchat-clickable-notice');
+        el.addEventListener('click', () => this.app.workspace.getLeaf('tab').openFile(file));
+      }
+    } catch (err) {
+      new Notice('RobTerminal: could not save the note — ' + err.message, 8000);
+    }
+  }
+
+  dispose() {
+    this.renderSeq += 1;
+  }
+}
+
+/* ---------------- side question ---------------- */
+
+/**
+ * A small chat in the side column about one highlighted passage. Claude's
+ * first turn forks the main conversation (--resume <id> --fork-session), so it
+ * knows the context without adding anything to the main chat. Never saved.
+ */
+class SubChat extends ChatPanel {
+  constructor(host, parentEl, quote) {
+    super(host.view, host.agent.id, parentEl, { sub: true, host, quote });
+  }
+
+  initialChat() {
+    const c = this.blankChat();
+    const main = this.host.chat || {};
+    c.model = main.model || c.model;
+    c.perm = main.perm !== undefined ? main.perm : c.perm;
+    c.cwd = main.cwd || this.view.cwd;
+    c.title = 'Side question';
+    return c;
+  }
+
+  persist() { /* side questions are not kept */ }
+
+  build(parentEl) {
+    const q = this.opts.quote;
+    const main = this.host.chat || {};
+    this.forkFrom = q.fork && this.agent.id === 'claude' && claudeSessionExists(main.cwd || this.view.cwd, main.sessionId)
+      ? main.sessionId : '';
+
+    this.el = parentEl.createDiv({ cls: 'robchat-sub' });
+    const head = this.el.createDiv({ cls: 'robchat-pane-head' });
+    const title = head.createDiv({ cls: 'robchat-pane-title' });
+    title.addEventListener('click', () => this.host.sideEl.removeClass('focus-scratch'));
+    setIcon(title.createSpan({ cls: 'robchat-pane-icon' }), ASK_ICON);
+    title.createSpan({ text: 'Side question' });
+    title.createSpan({
+      cls: 'robchat-pane-badge',
+      text: this.forkFrom ? 'knows this chat' : 'not saved',
+      attr: {
+        'aria-label': this.forkFrom
+          ? 'Branched from the main conversation: it knows the context, and nothing is added to the main chat'
+          : 'A separate, temporary chat; closing it discards it',
+      },
+    });
+    head.createDiv({ cls: 'robterm-spacer' });
+    const close = head.createEl('button', { cls: 'robterm-btn', attr: { 'aria-label': 'Close the side question (Esc)' } });
+    setIcon(close, 'x');
+    close.addEventListener('click', (evt) => { evt.preventDefault(); this.host.closeSub(); });
+
+    this.quoteEl = this.el.createDiv({ cls: 'robchat-quote', attr: { 'aria-label': 'Click to expand' } });
+    this.quoteEl.createDiv({ cls: 'robchat-quote-src', text: q.label || 'Highlighted' });
+    this.quoteEl.createDiv({ cls: 'robchat-quote-text', text: q.text });
+    this.quoteEl.addEventListener('click', () => {
+      const sel = (this.el.ownerDocument || document).getSelection();
+      if (sel && !sel.isCollapsed) return; // selecting inside the quote
+      this.quoteEl.toggleClass('is-expanded', !this.quoteEl.hasClass('is-expanded'));
+    });
+
+    this.scrollEl = this.el.createDiv({ cls: 'robchat-scroll' });
+    this.msgsEl = this.scrollEl.createDiv({ cls: 'robchat-msgs' });
+    this.msgsEl.addEventListener('click', (evt) => this.onTranscriptClick(evt));
+    this.setupScroll();
+    this.buildComposer(this.el);
+  }
+
+  composerPlaceholder() {
+    return 'Ask about the highlighted text… (Enter on empty: explain it)';
+  }
+
+  composerHint() {
+    return 'Enter send · Esc close';
+  }
+
+  updateHeader() {
+    if (!this.footLeft || !this.chat) return;
+    this.footLeft.setText((this.chat.model || 'default model') + ' · ' + (this.forkFrom ? 'branched from the main chat' : 'separate chat'));
+  }
+
+  renderEmpty() {
+    this.msgsEl.createDiv({
+      cls: 'robchat-sub-empty',
+      text: 'Ask anything about the highlighted passage. This side chat is temporary: closing it throws it away.',
+    });
+  }
+
+  submit() {
+    if (!this.input.value.trim() && !this.chat.messages.length && !this.run) {
+      this.send('Explain this.');
+      return;
+    }
+    super.submit();
+  }
+
+  onInputKey(evt) {
+    if (evt.key === 'Escape' && !evt.isComposing && !this.run) {
+      evt.preventDefault();
+      evt.stopPropagation();
+      this.host.closeSub();
+      return;
+    }
+    super.onInputKey(evt);
+  }
+
+  buildPrompt(text, chat) {
+    let prompt = this.scratchContext(chat);
+    if (!chat.messages.length) prompt += quotePrompt(this.opts.quote, !!this.forkFrom);
+    return prompt + text;
+  }
+
+  buildArgs(chat) {
+    const args = super.buildArgs(chat);
+    if (this.agent.id === 'claude' && !chat.sessionId && this.forkFrom) args.push('--resume', this.forkFrom, '--fork-session');
+    return args;
   }
 }
 
@@ -2395,6 +3390,7 @@ class RobTerminalView extends ItemView {
     this.registerDomEvent(this.contentEl, 'focusin', (evt) => {
       if (this.termEl.contains(evt.target)) this.plugin.claimKeyboard(this);
       else this.plugin.releaseKeyboard(this);
+      if (this.surface !== 'terminal') this.plugin.lastChatView = this;
     });
     this.registerDomEvent(this.contentEl, 'focusout', (evt) => {
       const next = evt.relatedTarget;
@@ -2418,6 +3414,7 @@ class RobTerminalView extends ItemView {
     if (chat) {
       if (!this.panels[surface]) this.panels[surface] = new ChatPanel(this, surface, this.chatHost);
       for (const [id, panel] of Object.entries(this.panels)) panel.show(id === surface);
+      this.plugin.lastChatView = this;
     } else {
       for (const panel of Object.values(this.panels)) panel.show(false);
     }
@@ -2429,6 +3426,12 @@ class RobTerminalView extends ItemView {
 
   toggleSurface() {
     this.setSurface(this.surface === 'terminal' ? this.lastChat || 'claude' : 'terminal');
+  }
+
+  /** The visible chat panel, switching this pane to its last chat if needed. */
+  chatPanel() {
+    if (this.surface === 'terminal') this.setSurface(this.lastChat || 'claude');
+    return this.panels[this.surface] || null;
   }
 
   /** In chat mode the live terminal can sit under the chat as a drawer. */
@@ -3014,7 +4017,7 @@ class RobTerminalPlugin extends Plugin {
   scopeCommandIds() {
     const ids = Object.keys(DEFAULT_COMMAND_HOTKEYS)
       .concat(['terminal-new-tab', 'terminal-popout-window', 'reveal-in-explorer', 'clear-terminal',
-        'chat-claude', 'chat-codex', 'toggle-surface']);
+        'chat-claude', 'chat-codex', 'toggle-surface', 'scratch-toggle']);
     for (const profile of this.profiles || []) ids.push('open-profile-' + profile.id);
     return ids;
   }
@@ -3131,7 +4134,7 @@ class RobTerminalPlugin extends Plugin {
         workspace.revealLeaf(existing.leaf);
         existing.changeDirectory(dir);
         existing.setSurface(opts.surface || existing.surface);
-        return;
+        return existing;
       }
     }
 
@@ -3156,6 +4159,70 @@ class RobTerminalPlugin extends Plugin {
     if (opts.elevated && leaf.view instanceof RobTerminalView) {
       leaf.view.elevated = true;
     }
+    return leaf.view instanceof RobTerminalView ? leaf.view : null;
+  }
+
+  /* ---------------- scratch note + side questions from notes ---------------- */
+
+  /** Keeps closed scratch notes in memory (never on disk) so a close can be undone. */
+  stashScratch(text) {
+    if (!this.closedScratches) this.closedScratches = [];
+    this.closedScratches = this.closedScratches.filter((s) => s.text !== text);
+    this.closedScratches.push({ text, ts: Date.now() });
+    if (this.closedScratches.length > 10) this.closedScratches.shift();
+  }
+
+  lastStashedScratch() {
+    const list = this.closedScratches || [];
+    return list.length ? list[list.length - 1] : null;
+  }
+
+  takeStashedScratch(text) {
+    if (this.closedScratches) this.closedScratches = this.closedScratches.filter((s) => s.text !== text);
+  }
+
+  /** The chat pane that note actions go to: the last chat used, or a new one. */
+  async chatTarget(file) {
+    const views = this.terminalViews();
+    let view = views.includes(this.lastChatView) ? this.lastChatView : null;
+    if (!view) view = views.find((v) => v.surface !== 'terminal') || null;
+    if (!view) view = await this.openTerminal({ mode: 'split', surface: 'claude', dir: this.dirForAbstractFile(file) });
+    if (!view) return null;
+    this.app.workspace.revealLeaf(view.leaf);
+    return view.chatPanel();
+  }
+
+  chatTargetName() {
+    const views = this.terminalViews();
+    const view = views.includes(this.lastChatView) ? this.lastChatView : views.find((v) => v.surface !== 'terminal');
+    const id = view && view.surface !== 'terminal' ? view.surface : view ? view.lastChat : 'claude';
+    return (AGENTS[id] || AGENTS.claude).name;
+  }
+
+  async askAboutSelection(editor, mdView) {
+    const text = editor.getSelection().trim();
+    if (!text) return;
+    const file = mdView && mdView.file;
+    const line = editor.getCursor('from').line + 1;
+    const panel = await this.chatTarget(file);
+    if (!panel) return;
+    panel.askAbout({
+      text,
+      source: 'note',
+      path: file ? file.path : '',
+      line,
+      label: 'From ' + (file ? file.basename : 'a note') + ', line ' + line,
+      fork: false,
+      context: editor.getValue(),
+    });
+  }
+
+  async addSelectionToScratch(editor, mdView) {
+    const text = editor.getSelection().trim();
+    if (!text) return;
+    const panel = await this.chatTarget(mdView && mdView.file);
+    if (!panel) return;
+    panel.ensureScratch().append(text, 'you');
   }
 
   /* ---------------- commands ---------------- */
@@ -3258,6 +4325,35 @@ class RobTerminalPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: 'ask-selection',
+      name: 'Ask about the selected text (side question)',
+      editorCheckCallback: (checking, editor, view) => {
+        if (!editor.getSelection().trim()) return false;
+        if (!checking) this.askAboutSelection(editor, view);
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: 'scratch-add-selection',
+      name: 'Add the selected text to the scratch note',
+      editorCheckCallback: (checking, editor, view) => {
+        if (!editor.getSelection().trim()) return false;
+        if (!checking) this.addSelectionToScratch(editor, view);
+        return true;
+      },
+    });
+
+    this.addCommand({
+      id: 'scratch-toggle',
+      name: 'Show or hide the scratch note',
+      callback: async () => {
+        const panel = await this.chatTarget(this.app.workspace.getActiveFile());
+        if (panel) panel.toggleScratch();
+      },
+    });
+
+    this.addCommand({
       id: 'toggle-surface',
       name: 'Toggle plain terminal / chat view in the active pane',
       checkCallback: (checking) => {
@@ -3285,7 +4381,18 @@ class RobTerminalPlugin extends Plugin {
       this.addMenuEntries(menu, this.dirForAbstractFile(file));
     }));
 
-    this.registerEvent(this.app.workspace.on('editor-menu', (menu, _editor, view) => {
+    this.registerEvent(this.app.workspace.on('editor-menu', (menu, editor, view) => {
+      const selected = editor && typeof editor.getSelection === 'function' ? editor.getSelection().trim() : '';
+      if (selected) {
+        menu.addItem((item) => item
+          .setTitle('Ask ' + this.chatTargetName() + ' about selection')
+          .setIcon(ASK_ICON)
+          .onClick(() => this.askAboutSelection(editor, view)));
+        menu.addItem((item) => item
+          .setTitle('Add selection to scratch note')
+          .setIcon(SCRATCH_ICON)
+          .onClick(() => this.addSelectionToScratch(editor, view)));
+      }
       if (view && view.file) this.addMenuEntries(menu, this.dirForAbstractFile(view.file));
     }));
   }
@@ -3656,4 +4763,5 @@ module.exports.default = RobTerminalPlugin;
 // For tests run outside Obsidian; the plugin itself never reads these.
 module.exports._internals = {
   AgentRun, TurnBuilder, ChatStore, SttServer, toolBodyMarkdown, toolSummary, resampleTo16k, findAgentExe,
+  scratchBlocks, extractScratch, stripScratch, fenceFor, scratchPrompt, quotePrompt, scratchCardHtml, messageText,
 };
