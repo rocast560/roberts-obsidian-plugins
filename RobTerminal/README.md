@@ -40,9 +40,12 @@ then click **Ask** on the pill that appears. In a note, right-click the selectio
 and pick *Ask Claude about selection*, or run *Ask about the selected text*. A
 small chat opens beside the main one with the passage quoted.
 
-- With Claude, the first turn forks the main conversation (`--resume <id>
-  --fork-session`). The side chat knows the context, and nothing is added to the
-  main chat. For a note, the side chat gets the note's text instead.
+- The first turn forks the main conversation: Claude with `--resume <id>
+  --fork-session`, Codex with `codex exec fork <id>` (v2.4.1). The side chat knows
+  the context, and nothing is added to the main chat. Follow-ups resume the side
+  chat's own session. If the main session is gone, the side chat retries once as a
+  fresh chat with the quoted message as context. For a note, the side chat gets the
+  note's text instead.
 - Enter on an empty box asks *Explain this*. Esc closes the side chat. Side chats
   are never saved.
 
@@ -307,5 +310,9 @@ pill, a side question answered in a forked session while the main chat stays
 unchanged, the note right-click menu, the narrow and wide layouts, resizing,
 *Save as note*, and restoring a closed note. Ten unit checks cover the
 ```` ```scratch ```` parser, including four-backtick fences that hold code blocks.
-Codex side questions were not run live; they take the no-fork path and get the
-quoted message as context.
+
+Codex (v2.4.1, 2026-11-28): 13 end-to-end checks with real `codex exec` turns.
+Codex rewrote the scratch note. A side question forked the main thread
+(`exec fork`), knew what the main chat was about, got its own thread, and left the
+main chat unchanged. Follow-ups used `exec resume` on the side thread. A fork of a
+missing thread ("no rollout found") retried as a fresh chat and answered.

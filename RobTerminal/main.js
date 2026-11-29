@@ -1367,6 +1367,24 @@ function quotePrompt(q, forked) {
   return out.join('\n');
 }
 
+/**
+ * `codex exec` arguments. verb: '' (new session), 'resume' or 'fork'; id is the
+ * session to resume or fork. The prompt always comes on stdin ('-').
+ */
+function codexArgs(chat, verb, id) {
+  const args = ['exec'];
+  if (verb) args.push(verb);
+  args.push('--json', '--skip-git-repo-check');
+  if (chat.model) args.push('-m', chat.model);
+  if (chat.perm) args.push('-c', 'sandbox_mode="' + chat.perm + '"');
+  if (verb && id) args.push(id);
+  args.push('-');
+  return args;
+}
+
+/** A fork that failed because the main session is gone (Claude or Codex wording). */
+const FORK_MISSING_RE = /no rollout found|no conversation found|(session|thread)[^\n]*not found/i;
+
 /** True when Claude Code has a saved session file for this id under this cwd. */
 function claudeSessionExists(cwd, id) {
   if (!id || !cwd) return false;
@@ -2344,15 +2362,11 @@ class ChatPanel {
       if (chat.sessionId) args.push('--resume', chat.sessionId);
       return args;
     }
-    const args = ['exec'];
-    if (chat.sessionId) args.push('resume');
-    args.push('--json', '--skip-git-repo-check');
-    if (chat.model) args.push('-m', chat.model);
-    if (chat.perm) args.push('-c', 'sandbox_mode="' + chat.perm + '"');
-    if (chat.sessionId) args.push(chat.sessionId);
-    args.push('-');
-    return args;
+    return codexArgs(chat, chat.sessionId ? 'resume' : '', chat.sessionId);
   }
+
+  /** Called after every finished turn; side questions use it to recover a failed fork. */
+  afterTurn() { /* nothing for the main chat */ }
 
   /** What actually goes to the CLI: the typed text plus any scratch context. */
   buildPrompt(text, chat) {
@@ -2425,6 +2439,7 @@ class ChatPanel {
         this.finishTurn(turn);
         this.applyScratch(turn, chat);
         this.persist(chat);
+        this.afterTurn(turn, chat, user, stopped);
       },
     });
     this.run = run;
@@ -3193,9 +3208,11 @@ class ScratchPad {
 /* ---------------- side question ---------------- */
 
 /**
- * A small chat in the side column about one highlighted passage. Claude's
- * first turn forks the main conversation (--resume <id> --fork-session), so it
- * knows the context without adding anything to the main chat. Never saved.
+ * A small chat in the side column about one highlighted passage. The first
+ * turn forks the main conversation (Claude: --resume <id> --fork-session;
+ * Codex: exec fork <id>), so it knows the context without adding anything to
+ * the main chat. If the fork fails because that session is gone, it retries
+ * once as a fresh chat with the quoted message as context. Never saved.
  */
 class SubChat extends ChatPanel {
   constructor(host, parentEl, quote) {
@@ -3216,9 +3233,7 @@ class SubChat extends ChatPanel {
 
   build(parentEl) {
     const q = this.opts.quote;
-    const main = this.host.chat || {};
-    this.forkFrom = q.fork && this.agent.id === 'claude' && claudeSessionExists(main.cwd || this.view.cwd, main.sessionId)
-      ? main.sessionId : '';
+    this.forkFrom = this.forkTarget(q, this.host.chat || {});
 
     this.el = parentEl.createDiv({ cls: 'robchat-sub' });
     const head = this.el.createDiv({ cls: 'robchat-pane-head' });
@@ -3226,15 +3241,8 @@ class SubChat extends ChatPanel {
     title.addEventListener('click', () => this.host.sideEl.removeClass('focus-scratch'));
     setIcon(title.createSpan({ cls: 'robchat-pane-icon' }), ASK_ICON);
     title.createSpan({ text: 'Side question' });
-    title.createSpan({
-      cls: 'robchat-pane-badge',
-      text: this.forkFrom ? 'knows this chat' : 'not saved',
-      attr: {
-        'aria-label': this.forkFrom
-          ? 'Branched from the main conversation: it knows the context, and nothing is added to the main chat'
-          : 'A separate, temporary chat; closing it discards it',
-      },
-    });
+    this.badgeEl = title.createSpan({ cls: 'robchat-pane-badge' });
+    this.showForkState();
     head.createDiv({ cls: 'robterm-spacer' });
     const close = head.createEl('button', { cls: 'robterm-btn', attr: { 'aria-label': 'Close the side question (Esc)' } });
     setIcon(close, 'x');
@@ -3300,10 +3308,43 @@ class SubChat extends ChatPanel {
     return prompt + text;
   }
 
+  /** The main session to branch from, or '' to start a separate chat. */
+  forkTarget(q, main) {
+    if (!q.fork || !main.sessionId) return '';
+    if (this.agent.id === 'claude') return claudeSessionExists(main.cwd || this.view.cwd, main.sessionId) ? main.sessionId : '';
+    return main.sessionId; // Codex: a missing thread is caught after the turn (afterTurn)
+  }
+
+  showForkState() {
+    this.badgeEl.setText(this.forkFrom ? 'knows this chat' : 'not saved');
+    this.badgeEl.setAttribute('aria-label', this.forkFrom
+      ? 'Branched from the main conversation: it knows the context, and nothing is added to the main chat'
+      : 'A separate, temporary chat; closing it discards it');
+    this.updateHeader();
+  }
+
   buildArgs(chat) {
-    const args = super.buildArgs(chat);
-    if (this.agent.id === 'claude' && !chat.sessionId && this.forkFrom) args.push('--resume', this.forkFrom, '--fork-session');
-    return args;
+    if (!chat.sessionId && this.forkFrom) {
+      if (this.agent.id === 'codex') return codexArgs(chat, 'fork', this.forkFrom);
+      return super.buildArgs(chat).concat(['--resume', this.forkFrom, '--fork-session']);
+    }
+    return super.buildArgs(chat);
+  }
+
+  /** The fork failed because the main session is gone: ask again as a fresh chat. */
+  afterTurn(turn, chat, user, stopped) {
+    if (stopped || !this.forkFrom || chat.sessionId || turn.status !== 'error') return;
+    const why = turn.parts.filter((p) => p.kind === 'error').map((p) => p.text).join('\n');
+    if (!FORK_MISSING_RE.test(why) || chat.messages.length !== 2) return;
+    this.forkFrom = '';
+    this.showForkState();
+    for (const m of chat.messages) if (m._el) m._el.remove();
+    chat.messages = [];
+    this.send(user.text);
+    const note = document.createElement('div');
+    note.className = 'robchat-msg robchat-note';
+    note.setText('Couldn’t branch from the main chat (its session was not found), so this side chat started fresh with the quoted message as context.');
+    this.msgsEl.prepend(note);
   }
 }
 
@@ -4764,4 +4805,5 @@ module.exports.default = RobTerminalPlugin;
 module.exports._internals = {
   AgentRun, TurnBuilder, ChatStore, SttServer, toolBodyMarkdown, toolSummary, resampleTo16k, findAgentExe,
   scratchBlocks, extractScratch, stripScratch, fenceFor, scratchPrompt, quotePrompt, scratchCardHtml, messageText,
+  codexArgs, FORK_MISSING_RE,
 };

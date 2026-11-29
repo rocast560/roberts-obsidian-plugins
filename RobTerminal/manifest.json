@@ -1,7 +1,7 @@
 {
   "id": "rob-terminal",
   "name": "RobTerminal",
-  "version": "2.4.0",
+  "version": "2.4.1",
   "minAppVersion": "1.4.0",
   "description": "A real terminal in Obsidian. Genuine Windows ConPTY via node-pty, rendered with xterm.js - so PSReadLine, psmux, Claude Code and vim all just work. Plus Claude and Codex chat views with a temporary scratch note the agent can rewrite, side questions about highlighted text, Markdown answers and voice input. Splits beneath the note, opens from any folder, and can run elevated in a pane.",
   "author": "Rob",
