@@ -31,6 +31,10 @@ const {
   setIcon,
   Menu,
   Scope,
+  loadPrism,
+  loadMathJax,
+  renderMath,
+  finishRenderMath,
 } = require('obsidian');
 
 const { spawn } = require('child_process');
@@ -38,6 +42,7 @@ const net = require('net');
 const crypto = require('crypto');
 const nodePath = require('path');
 const fs = require('fs');
+const { StringDecoder } = require('string_decoder');
 
 const VIEW_TYPE_ROBTERM = 'rob-terminal-view';
 
@@ -62,6 +67,20 @@ const DEFAULT_SETTINGS = {
   showRibbonIcon: true,
   confirmCloseWhileRunning: false,
   psmuxPrefix: 'ctrl+b',
+
+  // AI chat
+  claudePath: '',
+  codexPath: '',
+  claudePermission: 'auto',
+  claudeModel: '',
+  codexSandbox: '',
+  codexModel: '',
+  chatInputHistory: [],
+
+  // Voice input (speech-to-text server speaking the jarvis-voice stt protocol)
+  sttPython: '',
+  sttScript: '',
+  voiceAutoSend: false,
 };
 
 /** How long a pressed psmux prefix keeps the next key routed to the shell. */
@@ -214,22 +233,27 @@ function detectProfiles() {
 
 let XTERM = null;
 
+function readVendor(pluginDir, file) {
+  return fs.readFileSync(nodePath.join(pluginDir, 'vendor', file), 'utf8');
+}
+
+// The vendored bundles are UMD. Handing them a module/exports pair makes
+// them take the CommonJS branch and hand the export straight back.
+function runUmd(code, name) {
+  const mod = { exports: {} };
+  const fn = new Function(
+    'module', 'exports', 'define', 'require',
+    code + '\n//# sourceURL=robterm-vendor/' + name,
+  );
+  fn.call(window, mod, mod.exports, undefined, undefined);
+  return mod.exports;
+}
+
 function loadXterm(pluginDir) {
   if (XTERM) return XTERM;
 
-  const read = (file) => fs.readFileSync(nodePath.join(pluginDir, 'vendor', file), 'utf8');
-
-  // The vendored bundles are UMD. Handing them a module/exports pair makes
-  // them take the CommonJS branch and hand the export straight back.
-  const umd = (code, name) => {
-    const mod = { exports: {} };
-    const fn = new Function(
-      'module', 'exports', 'define', 'require',
-      code + '\n//# sourceURL=robterm-vendor/' + name,
-    );
-    fn.call(window, mod, mod.exports, undefined, undefined);
-    return mod.exports;
-  };
+  const read = (file) => readVendor(pluginDir, file);
+  const umd = runUmd;
 
   XTERM = {
     Terminal: umd(read('xterm.js'), 'xterm.js').Terminal,
@@ -537,6 +561,1758 @@ function revealInExplorer(target) {
 }
 
 /* ------------------------------------------------------------------ *
+ * AI chat: Claude Code and Codex, driven headless, rendered as Markdown
+ *
+ * Each turn runs the real CLI once in print/exec mode with JSON event
+ * output and the prompt on stdin, then resumes the same session on the next
+ * turn (`claude -p --resume <id>`, `codex exec resume <id>`). So the chat is
+ * the genuine agent with its tools, hooks and config - only the rendering
+ * is ours: Obsidian's own Markdown renderer, so it follows the theme.
+ * ------------------------------------------------------------------ */
+
+const AGENTS = {
+  claude: { id: 'claude', name: 'Claude', icon: 'sparkles' },
+  codex: { id: 'codex', name: 'Codex', icon: 'bot' },
+};
+
+const CLAUDE_PERMISSIONS = [
+  ['auto', 'Auto', 'A classifier approves safe tool calls'],
+  ['acceptEdits', 'Accept edits', 'File edits allowed; other tools that need approval are denied'],
+  ['plan', 'Plan', 'Read-only planning, no changes'],
+  ['manual', 'Manual', 'Anything that would need approval is denied'],
+  ['bypassPermissions', 'Bypass', 'Every tool call allowed without checks'],
+];
+
+const CLAUDE_MODELS = [
+  ['', 'Default'],
+  ['fable', 'Fable'],
+  ['opus', 'Opus'],
+  ['sonnet', 'Sonnet'],
+  ['haiku', 'Haiku'],
+];
+
+const CODEX_SANDBOXES = [
+  ['', 'Config', 'Whatever ~/.codex/config.toml says'],
+  ['read-only', 'Read-only', 'Commands may read but not write'],
+  ['workspace-write', 'Workspace', 'Writes allowed inside the working directory'],
+  ['danger-full-access', 'Full access', 'No sandbox at all'],
+];
+
+const ANSI_RE = /\x1b\[[0-?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
+
+function stripAnsi(s) {
+  return String(s == null ? '' : s).replace(ANSI_RE, '');
+}
+
+function clip(s, max) {
+  s = String(s == null ? '' : s);
+  return s.length > max ? s.slice(0, max) + '\n… (' + (s.length - max) + ' more characters)' : s;
+}
+
+function newId() {
+  return Date.now().toString(36) + '-' + crypto.randomBytes(4).toString('hex');
+}
+
+function findAgentExe(id, override) {
+  if (override && exists(override)) return override;
+  const home = process.env.USERPROFILE || '';
+  const local = process.env.LOCALAPPDATA || '';
+  const roaming = process.env.APPDATA || '';
+  const extra = id === 'claude'
+    ? [nodePath.join(home, '.local', 'bin'), nodePath.join(roaming, 'npm')]
+    : [nodePath.join(local, 'Programs', 'OpenAI', 'Codex', 'bin'), nodePath.join(roaming, 'npm')];
+  return which(id + '.exe', extra) || which(id + '.cmd', extra);
+}
+
+/** Kills a process and everything it started (agent shells, builds, ...). */
+function killTree(pid) {
+  if (!pid) return;
+  try {
+    const child = spawn('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    child.on('error', () => { /* already gone */ });
+  } catch (_) { /* already gone */ }
+}
+
+function relTime(ts) {
+  const s = Math.round((Date.now() - ts) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.round(s / 60) + 'm ago';
+  if (s < 86400) return Math.round(s / 3600) + 'h ago';
+  return Math.round(s / 86400) + 'd ago';
+}
+
+function shortPath(p) {
+  const parts = String(p || '').split(/[\\/]/).filter(Boolean);
+  return parts.length > 2 ? '…\\' + parts.slice(-2).join('\\') : String(p || '');
+}
+
+/* ---------------- one CLI turn ---------------- */
+
+/**
+ * Runs one agent turn: spawns the CLI, writes the prompt to stdin, and
+ * reports each JSON line from stdout. The prompt goes over stdin so no
+ * Windows argument quoting ever touches it.
+ */
+class AgentRun {
+  constructor(o) {
+    this.o = o;
+    this.proc = null;
+    this.stopped = false;
+    this.done = false;
+    this.stderr = '';
+    this.lineBuf = '';
+    this.decoder = new StringDecoder('utf8');
+  }
+
+  start() {
+    const { exe, args, cwd, prompt } = this.o;
+    const env = Object.assign({}, process.env);
+    // Obsidian may itself have been launched from a Claude Code or psmux
+    // session; none of those markers apply to a fresh agent run.
+    for (const k of ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'ELECTRON_RUN_AS_NODE',
+      'PSMUX_SESSION', 'PSMUX_TARGET_SESSION', 'PSMUX_PANE', 'TMUX', 'TMUX_PANE']) {
+      delete env[k];
+    }
+    env.NO_COLOR = '1';
+    const isScript = /\.(cmd|bat)$/i.test(exe);
+    try {
+      this.proc = spawn(exe, args, {
+        cwd: exists(cwd) ? cwd : undefined,
+        env,
+        windowsHide: true,
+        shell: isScript,
+        stdio: ['pipe', 'pipe', 'pipe'],
+      });
+    } catch (err) {
+      this.finish(-1, err.message);
+      return;
+    }
+    this.proc.on('error', (err) => this.finish(-1, err.message));
+    this.proc.stdout.on('data', (d) => this.onStdout(this.decoder.write(d)));
+    this.proc.stderr.on('data', (d) => {
+      if (this.stderr.length < 40000) this.stderr += d.toString('utf8');
+    });
+    this.proc.on('close', (code) => {
+      this.onStdout(this.decoder.end() + '\n');
+      this.finish(code, this.stderr);
+    });
+    this.proc.stdin.on('error', () => { /* process exited before reading */ });
+    this.proc.stdin.end(prompt, 'utf8');
+  }
+
+  onStdout(text) {
+    this.lineBuf += text;
+    let nl;
+    while ((nl = this.lineBuf.indexOf('\n')) >= 0) {
+      const line = this.lineBuf.slice(0, nl).trim();
+      this.lineBuf = this.lineBuf.slice(nl + 1);
+      if (!line || line[0] !== '{') continue;
+      let ev;
+      try { ev = JSON.parse(line); } catch (_) { continue; }
+      try { this.o.onEvent(ev); } catch (err) { console.error('RobTerminal chat event', err); }
+    }
+  }
+
+  finish(code, stderr) {
+    if (this.done) return;
+    this.done = true;
+    this.o.onExit(code, stderr, this.stopped);
+  }
+
+  stop() {
+    this.stopped = true;
+    if (this.proc && this.proc.pid) killTree(this.proc.pid);
+  }
+}
+
+/* ---------------- events -> message parts ---------------- */
+
+/**
+ * Turns the two CLIs' event streams into one neutral list of parts:
+ *   {kind:'text', text}                      Markdown answer text
+ *   {kind:'thinking', text}                  reasoning summary
+ *   {kind:'tool', id, name, input, output, status:'running'|'done'|'error'}
+ *   {kind:'todo', items:[{text, done}]}
+ *   {kind:'error', text}
+ * No DOM in here; the panel renders whatever this produces.
+ */
+class TurnBuilder {
+  constructor(turn, cb) {
+    this.turn = turn;
+    this.cb = cb;
+    this.byId = new Map();
+    this.blocks = new Map();
+    this.streamed = new Set();
+    this.curMsg = '';
+  }
+
+  addPart(part) {
+    this.turn.parts.push(part);
+    this.cb.onChange(part, true);
+    return part;
+  }
+
+  changed(part) {
+    if (part) this.cb.onChange(part, false);
+  }
+
+  toolPart(id, name, input) {
+    let p = id ? this.byId.get(id) : null;
+    if (p) return p;
+    p = this.addPart({ kind: 'tool', id: id || newId(), name, input: input || {}, output: '', status: 'running' });
+    if (id) this.byId.set(id, p);
+    return p;
+  }
+
+  /* ---- Claude Code: --output-format stream-json --include-partial-messages ---- */
+
+  claude(ev) {
+    if (ev.session_id) this.cb.onSession(ev.session_id);
+    if (ev.parent_tool_use_id) return; // subagent chatter stays inside its tool card
+    switch (ev.type) {
+      case 'system':
+        if (ev.subtype === 'init' && ev.model) this.turn.model = ev.model;
+        return;
+      case 'stream_event':
+        this.claudeStream(ev.event || {}, ev);
+        return;
+      case 'assistant':
+        this.claudeAssistant(ev.message || {});
+        return;
+      case 'user':
+        this.claudeUser(ev.message || {});
+        return;
+      case 'result':
+        this.claudeResult(ev);
+        return;
+      default:
+    }
+  }
+
+  claudeStream(e, ev) {
+    if (e.type === 'message_start') {
+      this.curMsg = (e.message && e.message.id) || ev.api_message_id || this.curMsg;
+      return;
+    }
+    const mid = ev.api_message_id || this.curMsg;
+    const key = mid + ':' + e.index;
+    if (e.type === 'content_block_start') {
+      const b = e.content_block || {};
+      if (b.type === 'text') {
+        const p = this.addPart({ kind: 'text', text: b.text || '' });
+        this.blocks.set(key, p);
+        this.streamed.add(mid);
+      } else if (b.type === 'tool_use' || b.type === 'server_tool_use') {
+        const p = this.toolPart(b.id, b.name, null);
+        p._json = '';
+        this.blocks.set(key, p);
+      }
+      return;
+    }
+    if (e.type === 'content_block_delta') {
+      const p = this.blocks.get(key);
+      const d = e.delta || {};
+      if (!p) return;
+      if (d.type === 'text_delta' && p.kind === 'text') {
+        p.text += d.text || '';
+        this.changed(p);
+      } else if (d.type === 'input_json_delta' && p.kind === 'tool') {
+        p._json = (p._json || '') + (d.partial_json || '');
+      }
+      return;
+    }
+    if (e.type === 'content_block_stop') {
+      const p = this.blocks.get(key);
+      if (p && p.kind === 'tool' && p._json) {
+        try { p.input = JSON.parse(p._json); } catch (_) { /* full input arrives with the assistant event */ }
+        this.changed(p);
+      }
+    }
+  }
+
+  claudeAssistant(msg) {
+    for (const b of msg.content || []) {
+      if (b.type === 'text') {
+        // Already streamed through deltas; only a non-streaming CLI needs this.
+        if (!this.streamed.has(msg.id) && b.text) this.addPart({ kind: 'text', text: b.text });
+      } else if (b.type === 'tool_use' || b.type === 'server_tool_use') {
+        const p = this.toolPart(b.id, b.name, b.input);
+        p.input = b.input || p.input;
+        this.changed(p);
+      }
+    }
+  }
+
+  claudeUser(msg) {
+    if (!Array.isArray(msg.content)) return;
+    for (const b of msg.content) {
+      if (b.type !== 'tool_result') continue;
+      const p = this.byId.get(b.tool_use_id);
+      if (!p) continue;
+      p.output = clip(flattenToolContent(b.content), 30000);
+      p.status = b.is_error ? 'error' : 'done';
+      this.changed(p);
+    }
+  }
+
+  claudeResult(ev) {
+    this.turn.meta = {
+      ms: ev.duration_ms,
+      cost: ev.total_cost_usd,
+      turns: ev.num_turns,
+    };
+    const failed = ev.is_error || (ev.subtype && ev.subtype !== 'success');
+    const hasText = this.turn.parts.some((p) => p.kind === 'text' && p.text.trim());
+    if (failed) {
+      const why = ev.result || (Array.isArray(ev.errors) ? ev.errors.join('\n') : '') || ev.subtype || 'the turn failed';
+      this.addPart({ kind: 'error', text: String(why) });
+    } else if (!hasText && ev.result) {
+      this.addPart({ kind: 'text', text: String(ev.result) });
+    }
+  }
+
+  /* ---- Codex: codex exec --json ---- */
+
+  codex(ev) {
+    switch (ev.type) {
+      case 'thread.started':
+        if (ev.thread_id) this.cb.onSession(ev.thread_id);
+        return;
+      case 'item.started':
+      case 'item.updated':
+      case 'item.completed':
+        if (ev.item) this.codexItem(ev.item, ev.type === 'item.completed');
+        return;
+      case 'turn.completed':
+        this.turn.meta = Object.assign({}, this.turn.meta, { usage: ev.usage });
+        return;
+      case 'turn.failed':
+        this.addPart({ kind: 'error', text: (ev.error && ev.error.message) || 'the turn failed' });
+        return;
+      case 'error':
+        this.addPart({ kind: 'error', text: ev.message || 'error' });
+        return;
+      default:
+    }
+  }
+
+  codexItem(it, completed) {
+    let p = this.byId.get(it.id);
+    const remember = (part) => { this.byId.set(it.id, part); return part; };
+    switch (it.type) {
+      case 'agent_message':
+        if (!p) p = remember(this.addPart({ kind: 'text', text: '' }));
+        p.text = it.text || '';
+        break;
+      case 'reasoning':
+        if (!it.text) return;
+        if (!p) p = remember(this.addPart({ kind: 'thinking', text: '' }));
+        p.text = it.text;
+        break;
+      case 'command_execution':
+        p = this.toolPart(it.id, 'Shell', { command: it.command });
+        p.output = clip(stripAnsi(it.aggregated_output || ''), 30000);
+        if (completed || it.status === 'completed' || it.status === 'failed' || it.status === 'declined') {
+          p.exitCode = it.exit_code;
+          p.status = it.exit_code === 0 && it.status !== 'failed' && it.status !== 'declined' ? 'done' : 'error';
+        }
+        break;
+      case 'file_change':
+        p = this.toolPart(it.id, 'Edit files', { changes: it.changes || [] });
+        p.input = { changes: it.changes || [] };
+        if (completed) p.status = it.status === 'failed' ? 'error' : 'done';
+        break;
+      case 'mcp_tool_call': {
+        p = this.toolPart(it.id, (it.server ? it.server + '.' : '') + (it.tool || 'tool'), it.arguments || {});
+        if (it.result) p.output = clip(flattenToolContent(it.result.content || it.result), 30000);
+        if (it.error) p.output = String(it.error.message || it.error);
+        if (completed || it.status === 'completed' || it.status === 'failed') {
+          p.status = it.status === 'failed' || it.error ? 'error' : 'done';
+        }
+        break;
+      }
+      case 'web_search':
+        p = this.toolPart(it.id, 'Web search', { query: it.query });
+        if (completed) p.status = 'done';
+        break;
+      case 'todo_list':
+        if (!p) p = remember(this.addPart({ kind: 'todo', items: [] }));
+        p.items = (it.items || []).map((t) => ({ text: t.text, done: !!t.completed }));
+        break;
+      case 'error':
+        if (!p) p = remember(this.addPart({ kind: 'error', text: it.message || 'error' }));
+        break;
+      default:
+        p = this.toolPart(it.id, it.type || 'item', it);
+        if (completed) p.status = 'done';
+    }
+    this.changed(p);
+  }
+
+  /* ---- end of turn ---- */
+
+  finish(code, stderr, stopped) {
+    for (const p of this.turn.parts) {
+      if (p.kind === 'tool' && p.status === 'running') {
+        p.status = stopped ? 'error' : 'done';
+        this.changed(p);
+      }
+    }
+    if (stopped) {
+      this.turn.status = 'stopped';
+      return;
+    }
+    const hasError = this.turn.parts.some((p) => p.kind === 'error');
+    if (code !== 0 && !hasError) {
+      const tail = stripAnsi(stderr || '').trim().split(/\r?\n/).slice(-25).join('\n');
+      this.addPart({ kind: 'error', text: (tail || 'the CLI exited with code ' + code) });
+    }
+    if (!this.turn.parts.length) this.addPart({ kind: 'error', text: 'No output from the CLI.' });
+    this.turn.status = this.turn.parts.some((p) => p.kind === 'error') ? 'error' : 'done';
+  }
+}
+
+function flattenToolContent(content) {
+  if (content == null) return '';
+  if (typeof content === 'string') return stripAnsi(content);
+  if (Array.isArray(content)) {
+    return content.map((c) => {
+      if (typeof c === 'string') return c;
+      if (c && c.type === 'text') return c.text || '';
+      if (c && c.type === 'image') return '[image]';
+      return JSON.stringify(c);
+    }).join('\n');
+  }
+  if (typeof content === 'object' && typeof content.text === 'string') return content.text;
+  try { return JSON.stringify(content, null, 2); } catch (_) { return String(content); }
+}
+
+/** One-line summary for a tool card. */
+function toolSummary(name, input) {
+  const i = input || {};
+  const base = (p) => nodePath.basename(String(p || ''));
+  if (i.command) return String(i.command).split('\n')[0];
+  if (i.file_path) return base(i.file_path);
+  if (i.notebook_path) return base(i.notebook_path);
+  if (i.pattern) return String(i.pattern);
+  if (i.url) return String(i.url);
+  if (i.query) return String(i.query);
+  if (i.description) return String(i.description);
+  if (Array.isArray(i.todos)) return i.todos.length + ' todos';
+  if (Array.isArray(i.changes)) {
+    return i.changes.map((c) => (c.kind ? c.kind + ' ' : '') + base(c.path)).join(', ');
+  }
+  for (const v of Object.values(i)) if (typeof v === 'string' && v) return v.split('\n')[0];
+  return '';
+}
+
+function fence(text, lang) {
+  const t = String(text == null ? '' : text);
+  let ticks = '```';
+  while (t.includes(ticks)) ticks += '`';
+  return ticks + (lang || '') + '\n' + t + '\n' + ticks;
+}
+
+function langFor(file) {
+  const ext = nodePath.extname(String(file || '')).slice(1).toLowerCase();
+  const map = { js: 'javascript', mjs: 'javascript', cjs: 'javascript', ts: 'typescript', py: 'python',
+    ps1: 'powershell', psm1: 'powershell', sh: 'bash', md: 'markdown', yml: 'yaml', rs: 'rust',
+    cs: 'csharp', kt: 'kotlin', rb: 'ruby', h: 'c', hpp: 'cpp', cc: 'cpp', typ: 'typst' };
+  return map[ext] || ext;
+}
+
+/** Markdown for an expanded tool card: what was asked, then what came back. */
+function toolBodyMarkdown(part) {
+  const i = part.input || {};
+  const out = [];
+  const name = String(part.name || '');
+  if (i.command) {
+    out.push(fence(i.command, /bash/i.test(name) ? 'bash' : 'powershell'));
+  } else if (i.old_string !== undefined && i.new_string !== undefined) {
+    const minus = String(i.old_string).split('\n').map((l) => '- ' + l).join('\n');
+    const plus = String(i.new_string).split('\n').map((l) => '+ ' + l).join('\n');
+    out.push('`' + (i.file_path || '') + '`', fence(minus + '\n' + plus, 'diff'));
+  } else if (Array.isArray(i.edits) && i.file_path) {
+    out.push('`' + i.file_path + '`');
+    for (const e of i.edits) {
+      out.push(fence(String(e.old_string || '').split('\n').map((l) => '- ' + l).join('\n') + '\n' +
+        String(e.new_string || '').split('\n').map((l) => '+ ' + l).join('\n'), 'diff'));
+    }
+  } else if (i.content !== undefined && i.file_path) {
+    out.push('`' + i.file_path + '`', fence(clip(i.content, 20000), langFor(i.file_path)));
+  } else if (Array.isArray(i.todos)) {
+    out.push(i.todos.map((t) => '- [' + (t.status === 'completed' ? 'x' : ' ') + '] ' +
+      (t.status === 'in_progress' ? '**' + t.content + '**' : t.content)).join('\n'));
+  } else if (Array.isArray(i.changes)) {
+    out.push(i.changes.map((c) => '- ' + (c.kind || 'change') + ' `' + c.path + '`').join('\n'));
+  } else if (Object.keys(i).length) {
+    out.push(fence(JSON.stringify(i, null, 2), 'json'));
+  }
+  if (part.output) {
+    const label = part.exitCode !== undefined && part.exitCode !== null ? 'Output (exit ' + part.exitCode + ')' : 'Output';
+    out.push('**' + label + '**', fence(part.output, ''));
+  }
+  return out.join('\n\n');
+}
+
+/* ---------------- chat Markdown ---------------- *
+ * Chat answers do not go through Obsidian's renderer: that one applies the vault
+ * theme and every plugin's post-processors (Code Styler and so on), so answers
+ * looked like notes. They are rendered here with marked (vendored) into plain
+ * HTML, and styles.css gives them one fixed, chat-app look. Raw HTML in an
+ * answer is shown as text, and only safe link schemes become links.
+ */
+
+let MARKED = null;
+
+const escHtml = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+const PRISM_ALIAS = {
+  sh: 'bash', shell: 'bash', zsh: 'bash', console: 'bash',
+  ps: 'powershell', ps1: 'powershell', pwsh: 'powershell',
+  py: 'python', js: 'javascript', ts: 'typescript', yml: 'yaml',
+  html: 'markup', xml: 'markup', svg: 'markup', 'c++': 'cpp', cs: 'csharp', 'c#': 'csharp',
+  rs: 'rust', md: 'markdown', vhd: 'vhdl', asm: 'nasm',
+};
+
+function highlightCode(text, lang) {
+  const Prism = window.Prism;
+  const id = PRISM_ALIAS[lang] || lang;
+  if (!Prism || !id || !Prism.languages || !Prism.languages[id]) return escHtml(text);
+  try {
+    return Prism.highlight(text, Prism.languages[id], id);
+  } catch (_) {
+    return escHtml(text);
+  }
+}
+
+function mathHtml(tex, display) {
+  const tag = display ? 'div' : 'span';
+  return '<' + tag + ' class="robchat-math" data-display="' + (display ? 1 : 0) + '" data-tex="' +
+    escHtml(tex.trim()) + '"></' + tag + '>';
+}
+
+const MD_EXTENSIONS = [
+  {
+    name: 'mathBlock',
+    level: 'block',
+    start(src) { const m = /\$\$|\\\[/.exec(src); return m ? m.index : undefined; },
+    tokenizer(src) {
+      const m = /^\$\$([\s\S]+?)\$\$[ \t]*(?:\n+|$)/.exec(src) || /^\\\[([\s\S]+?)\\\][ \t]*(?:\n+|$)/.exec(src);
+      if (m) return { type: 'mathBlock', raw: m[0], text: m[1] };
+      return undefined;
+    },
+    renderer(t) { return mathHtml(t.text, true) + '\n'; },
+  },
+  {
+    name: 'mathInline',
+    level: 'inline',
+    start(src) { const m = /\$|\\\(|\\\[/.exec(src); return m ? m.index : undefined; },
+    tokenizer(src) {
+      let m = /^\$\$([\s\S]+?)\$\$/.exec(src) || /^\\\[([\s\S]+?)\\\]/.exec(src);
+      if (m) return { type: 'mathInline', raw: m[0], text: m[1], display: true };
+      // $x$ but not prices: no space just inside the dollars, no digit right after.
+      m = /^\\\(([\s\S]+?)\\\)/.exec(src) || /^\$(?![\s$])((?:\\\$|[^$\n])+?)(?<![\s\\])\$(?!\d)/.exec(src);
+      if (m) return { type: 'mathInline', raw: m[0], text: m[1], display: false };
+      return undefined;
+    },
+    renderer(t) { return mathHtml(t.text, t.display); },
+  },
+  {
+    name: 'wikilink',
+    level: 'inline',
+    start(src) { const i = src.indexOf('[['); return i < 0 ? undefined : i; },
+    tokenizer(src) {
+      const m = /^\[\[([^\]\n|]+)(?:\|([^\]\n]+))?\]\]/.exec(src);
+      if (m) return { type: 'wikilink', raw: m[0], target: m[1].trim(), label: (m[2] || m[1]).trim() };
+      return undefined;
+    },
+    renderer(t) {
+      return '<a class="internal-link" data-href="' + escHtml(t.target) + '" href="#">' + escHtml(t.label) + '</a>';
+    },
+  },
+];
+
+const MD_RENDERER = {
+  code({ text, lang }) {
+    const language = String(lang || '').trim().split(/\s+/)[0].toLowerCase();
+    return '<div class="robchat-code"><div class="robchat-code-head"><span class="robchat-code-lang">' +
+      escHtml(language || 'text') + '</span></div><pre><code>' + highlightCode(text, language) +
+      '</code></pre></div>\n';
+  },
+  html({ text, block }) {
+    if (/^<br\s*\/?>$/i.test(text.trim())) return '<br>';
+    return block ? '<p>' + escHtml(text) + '</p>\n' : escHtml(text);
+  },
+  link({ href, title, tokens }) {
+    const label = this.parser.parseInline(tokens);
+    const url = String(href || '').trim();
+    const tip = title ? ' title="' + escHtml(title) + '"' : '';
+    if (/^(https?:|mailto:)/i.test(url)) {
+      return '<a class="external-link" href="' + escHtml(url) + '"' + tip + ' target="_blank" rel="noopener">' + label + '</a>';
+    }
+    if (url && !/^[a-z][a-z0-9+.-]*:/i.test(url)) {
+      let target = url;
+      try { target = decodeURI(url); } catch (_) { /* keep it as written */ }
+      return '<a class="internal-link" data-href="' + escHtml(target) + '" href="#"' + tip + '>' + label + '</a>';
+    }
+    return label;
+  },
+  image({ href, text }) {
+    const url = String(href || '').trim();
+    if (/^(https?:|data:image\/)/i.test(url)) return '<img src="' + escHtml(url) + '" alt="' + escHtml(text || '') + '">';
+    return escHtml(text || '');
+  },
+};
+
+function loadMarked(pluginDir) {
+  if (MARKED) return MARKED;
+  const { Marked } = runUmd(readVendor(pluginDir, 'marked.umd.js'), 'marked.umd.js');
+  MARKED = new Marked({ gfm: true, breaks: false });
+  MARKED.use({ extensions: MD_EXTENSIONS, renderer: MD_RENDERER });
+  return MARKED;
+}
+
+/** Loads Obsidian's Prism and MathJax once, for highlighting and math in chat. */
+let chatLibs = null;
+function loadChatLibs() {
+  if (!chatLibs) {
+    chatLibs = Promise.all([
+      Promise.resolve().then(() => loadPrism()).catch(() => null),
+      Promise.resolve().then(() => loadMathJax()).catch(() => null),
+    ]);
+  }
+  return chatLibs;
+}
+
+async function renderMd(pluginDir, markdown, el) {
+  await loadChatLibs();
+  el.innerHTML = loadMarked(pluginDir).parse(markdown);
+  let math = false;
+  el.querySelectorAll('.robchat-math').forEach((node) => {
+    const tex = node.getAttribute('data-tex') || '';
+    const display = node.getAttribute('data-display') === '1';
+    try {
+      const out = renderMath(tex, display);
+      out.addClass(display ? 'robchat-math-block' : 'robchat-math-inline');
+      node.replaceWith(out);
+      math = true;
+    } catch (_) {
+      node.textContent = display ? '$$' + tex + '$$' : '$' + tex + '$';
+    }
+  });
+  if (math) {
+    try { await finishRenderMath(); } catch (_) { /* math stays unstyled */ }
+  }
+}
+
+/** Gives every code block a copy button, and every table a scroll wrapper. */
+function decorateCodeBlocks(root) {
+  root.querySelectorAll('.robchat-code').forEach((box) => {
+    const head = box.querySelector('.robchat-code-head');
+    const code = box.querySelector('code');
+    if (!head || !code || head.querySelector('.robchat-copy-code')) return;
+    const btn = head.createEl('button', { cls: 'robchat-copy-code', attr: { 'aria-label': 'Copy code' } });
+    const show = (icon, label) => {
+      btn.empty();
+      setIcon(btn.createSpan({ cls: 'robchat-copy-icon' }), icon);
+      btn.createSpan({ text: label });
+    };
+    show('copy', 'Copy');
+    btn.addEventListener('click', (evt) => {
+      evt.preventDefault();
+      evt.stopPropagation();
+      navigator.clipboard.writeText(code.innerText.replace(/\n$/, ''));
+      show('check', 'Copied');
+      window.setTimeout(() => show('copy', 'Copy'), 1400);
+    });
+  });
+  root.querySelectorAll('table').forEach((table) => {
+    if (table.parentElement && table.parentElement.hasClass('robchat-table-wrap')) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'robchat-table-wrap';
+    table.replaceWith(wrap);
+    wrap.appendChild(table);
+  });
+}
+
+/* ---------------- chat storage ---------------- */
+
+/** Chats live as one JSON file each under <plugin>/chats, outside data.json. */
+class ChatStore {
+  constructor(dir) {
+    this.dir = dir;
+    this.index = null;
+    this.pending = new Map();
+    this.timer = 0;
+  }
+
+  file(id) {
+    return nodePath.join(this.dir, id + '.json');
+  }
+
+  loadIndex() {
+    if (this.index) return this.index;
+    this.index = new Map();
+    let names = [];
+    try { names = fs.readdirSync(this.dir); } catch (_) { return this.index; }
+    for (const name of names) {
+      if (!name.endsWith('.json')) continue;
+      try {
+        const c = JSON.parse(fs.readFileSync(nodePath.join(this.dir, name), 'utf8'));
+        if (c && c.id) this.index.set(c.id, ChatStore.summary(c));
+      } catch (_) { /* skip a damaged file */ }
+    }
+    return this.index;
+  }
+
+  static summary(c) {
+    return { id: c.id, agent: c.agent, title: c.title, cwd: c.cwd, updated: c.updated || 0 };
+  }
+
+  list(agent) {
+    return Array.from(this.loadIndex().values())
+      .filter((c) => c.agent === agent)
+      .sort((a, b) => b.updated - a.updated);
+  }
+
+  load(id) {
+    if (!id || !/^[a-z0-9-]+$/i.test(id)) return null;
+    try { return JSON.parse(fs.readFileSync(this.file(id), 'utf8')); } catch (_) { return null; }
+  }
+
+  save(chat) {
+    if (!chat.messages.length) return;
+    chat.updated = Date.now();
+    this.loadIndex().set(chat.id, ChatStore.summary(chat));
+    this.pending.set(chat.id, chat);
+    window.clearTimeout(this.timer);
+    this.timer = window.setTimeout(() => this.flush(false), 500);
+  }
+
+  serialize(chat) {
+    return JSON.stringify(chat, (k, v) => (k && k[0] === '_' ? undefined : v));
+  }
+
+  flush(sync) {
+    window.clearTimeout(this.timer);
+    const chats = Array.from(this.pending.values());
+    this.pending.clear();
+    if (!chats.length) return;
+    try { fs.mkdirSync(this.dir, { recursive: true }); } catch (_) { /* exists */ }
+    for (const chat of chats) {
+      const data = this.serialize(chat);
+      if (sync) {
+        try { fs.writeFileSync(this.file(chat.id), data, 'utf8'); } catch (err) { console.error('RobTerminal chat save', err); }
+      } else {
+        fs.writeFile(this.file(chat.id), data, 'utf8', (err) => {
+          if (err) console.error('RobTerminal chat save', err);
+        });
+      }
+    }
+  }
+
+  remove(id) {
+    this.pending.delete(id);
+    this.loadIndex().delete(id);
+    try { fs.unlinkSync(this.file(id)); } catch (_) { /* never saved */ }
+  }
+}
+
+/* ---------------- voice ---------------- */
+
+function defaultSttPaths() {
+  const dir = nodePath.join(process.env.USERPROFILE || '', 'Desktop', 'jarvis-voice');
+  const python = nodePath.join(dir, '.venv', 'Scripts', 'python.exe');
+  const script = nodePath.join(dir, 'stt_server.py');
+  return exists(python) && exists(script) ? { python, script } : { python: '', script: '' };
+}
+
+/**
+ * Long-lived speech-to-text process. Protocol (jarvis-voice stt_server.py):
+ *   startup  -> {"ready": true, "desc": "..."}\n
+ *   request  <- {"n": <samples>}\n + n little-endian int16 samples at 16 kHz
+ *   reply    -> {"text": "..."}\n
+ */
+class SttServer {
+  constructor(python, script) {
+    this.python = python;
+    this.script = script;
+    this.proc = null;
+    this.ready = null;
+    this.queue = [];
+    this.buf = '';
+    this.desc = '';
+  }
+
+  start() {
+    if (this.ready) return this.ready;
+    this.ready = new Promise((resolve, reject) => {
+      const env = Object.assign({}, process.env, { PYTHONUNBUFFERED: '1', PYTHONIOENCODING: 'utf-8' });
+      // Without a bigger CUDA cache the first GPU transcription costs ~15 s.
+      if (!env.CUDA_CACHE_MAXSIZE) env.CUDA_CACHE_MAXSIZE = '4294967296';
+      delete env.ELECTRON_RUN_AS_NODE;
+      let proc;
+      try {
+        proc = spawn(this.python, [this.script], {
+          cwd: nodePath.dirname(this.script), env, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
+        });
+      } catch (err) {
+        this.ready = null;
+        reject(err);
+        return;
+      }
+      this.proc = proc;
+      let errText = '';
+      proc.stderr.on('data', (d) => { errText = (errText + d.toString('utf8')).slice(-4000); });
+      proc.stdout.on('data', (d) => {
+        this.buf += d.toString('utf8');
+        let nl;
+        while ((nl = this.buf.indexOf('\n')) >= 0) {
+          const line = this.buf.slice(0, nl).trim();
+          this.buf = this.buf.slice(nl + 1);
+          let msg;
+          try { msg = JSON.parse(line); } catch (_) { continue; }
+          if (msg.ready) {
+            this.desc = msg.desc || '';
+            resolve(this.desc);
+          } else if (msg.text !== undefined) {
+            const w = this.queue.shift();
+            if (w) w.resolve(String(msg.text || '').trim());
+          }
+        }
+      });
+      proc.stdin.on('error', () => { /* surfaced through close */ });
+      const die = (why) => {
+        if (this.proc !== proc) return;
+        this.proc = null;
+        this.ready = null;
+        const err = new Error(why);
+        reject(err);
+        for (const w of this.queue.splice(0)) w.reject(err);
+      };
+      proc.on('error', (err) => die('speech server failed: ' + err.message));
+      proc.on('close', (code) => {
+        const tail = errText.trim().split(/\r?\n/).slice(-3).join(' ');
+        die('speech server exited (' + code + ')' + (tail ? ': ' + tail : ''));
+      });
+    });
+    return this.ready;
+  }
+
+  async transcribe(pcm16) {
+    await this.start();
+    const proc = this.proc;
+    if (!proc) throw new Error('speech server is not running');
+    return new Promise((resolve, reject) => {
+      this.queue.push({ resolve, reject });
+      proc.stdin.write(JSON.stringify({ n: pcm16.length }) + '\n');
+      proc.stdin.write(Buffer.from(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength));
+    });
+  }
+
+  dispose() {
+    const proc = this.proc;
+    this.proc = null;
+    this.ready = null;
+    if (!proc) return;
+    try { proc.stdin.end(); } catch (_) { /* gone */ }
+    window.setTimeout(() => { try { proc.kill(); } catch (_) { /* gone */ } }, 500);
+  }
+}
+
+/** Records the microphone and hands back 16 kHz mono int16 PCM. */
+class MicRecorder {
+  async start() {
+    this.stream = await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    });
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    this.ctx = new Ctx();
+    this.rate = this.ctx.sampleRate;
+    this.chunks = [];
+    this.level = 0;
+    this.src = this.ctx.createMediaStreamSource(this.stream);
+    this.node = this.ctx.createScriptProcessor(4096, 1, 1);
+    this.node.onaudioprocess = (e) => {
+      const d = e.inputBuffer.getChannelData(0);
+      this.chunks.push(new Float32Array(d));
+      let s = 0;
+      for (let i = 0; i < d.length; i++) s += d[i] * d[i];
+      this.level = Math.sqrt(s / d.length);
+    };
+    this.src.connect(this.node);
+    this.node.connect(this.ctx.destination);
+  }
+
+  release() {
+    try { this.src.disconnect(); } catch (_) { /* gone */ }
+    try { this.node.disconnect(); } catch (_) { /* gone */ }
+    if (this.stream) for (const t of this.stream.getTracks()) t.stop();
+    if (this.ctx) this.ctx.close().catch(() => { /* closed */ });
+  }
+
+  stop() {
+    this.release();
+    let total = 0;
+    for (const c of this.chunks) total += c.length;
+    const all = new Float32Array(total);
+    let off = 0;
+    for (const c of this.chunks) { all.set(c, off); off += c.length; }
+    const mono = resampleTo16k(all, this.rate);
+    const pcm = new Int16Array(mono.length);
+    for (let i = 0; i < mono.length; i++) {
+      const v = Math.max(-1, Math.min(1, mono[i]));
+      pcm[i] = v < 0 ? v * 0x8000 : v * 0x7fff;
+    }
+    return pcm;
+  }
+}
+
+/** Box-filter decimation: averages each output sample's source window. */
+function resampleTo16k(f32, rate) {
+  if (!rate || rate === 16000) return f32;
+  const ratio = rate / 16000;
+  const n = Math.floor(f32.length / ratio);
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const a = Math.floor(i * ratio);
+    const b = Math.max(a + 1, Math.min(f32.length, Math.floor((i + 1) * ratio)));
+    let s = 0;
+    for (let j = a; j < b; j++) s += f32[j];
+    out[i] = s / (b - a);
+  }
+  return out;
+}
+
+/* ---------------- chat panel (DOM) ---------------- */
+
+/**
+ * One agent's chat inside a RobTerminal pane: header, rendered transcript
+ * and a terminal-style composer. Claude and Codex each get their own panel,
+ * so switching between them keeps both conversations (and any running turn).
+ */
+class ChatPanel {
+  constructor(view, agentId, parentEl) {
+    this.view = view;
+    this.plugin = view.plugin;
+    this.app = view.app;
+    this.agent = AGENTS[agentId];
+    this.chat = null;
+    this.run = null;
+    this.rec = null;
+    this.histPos = -1;
+    this.dirty = new Set();
+    this.flushTimer = 0;
+    this.tick = 0;
+    this.build(parentEl);
+
+    const saved = view.chatIds && view.chatIds[agentId];
+    const loaded = saved ? this.plugin.chatStore.load(saved) : null;
+    this.setChat(loaded || this.blankChat());
+  }
+
+  blankChat() {
+    const s = this.plugin.settings;
+    const claude = this.agent.id === 'claude';
+    return {
+      id: newId(),
+      agent: this.agent.id,
+      title: '',
+      cwd: this.view.cwd,
+      sessionId: '',
+      model: claude ? s.claudeModel : s.codexModel,
+      perm: claude ? s.claudePermission : s.codexSandbox,
+      created: Date.now(),
+      updated: Date.now(),
+      messages: [],
+    };
+  }
+
+  /* ---- layout ---- */
+
+  build(parentEl) {
+    this.el = parentEl.createDiv({ cls: 'robchat robchat-hidden' });
+
+    const head = this.el.createDiv({ cls: 'robchat-head' });
+    this.titleBtn = head.createEl('button', { cls: 'robchat-title-btn' });
+    this.titleBtn.addEventListener('click', (evt) => this.showHistoryMenu(evt));
+    head.createDiv({ cls: 'robterm-spacer' });
+    this.modelChip = head.createEl('button', { cls: 'robchat-chip' });
+    this.modelChip.addEventListener('click', (evt) => this.showModelMenu(evt));
+    this.permChip = head.createEl('button', { cls: 'robchat-chip' });
+    this.permChip.addEventListener('click', (evt) => this.showPermMenu(evt));
+    const newBtn = head.createEl('button', { cls: 'robterm-btn', attr: { 'aria-label': 'New chat' } });
+    setIcon(newBtn, 'plus');
+    newBtn.addEventListener('click', () => { this.newChat(); this.focus(); });
+
+    this.scrollEl = this.el.createDiv({ cls: 'robchat-scroll' });
+    this.msgsEl = this.scrollEl.createDiv({ cls: 'robchat-msgs' });
+    this.msgsEl.addEventListener('click', (evt) => this.onTranscriptClick(evt));
+    // Pinned to the bottom until the user scrolls up. While pinned, any growth
+    // (async Markdown, streaming, expanded cards) re-pins through the
+    // ResizeObserver. Auto-scrolls only ever move down, so any upward move is
+    // the user and releases the pin; reaching the bottom again re-pins.
+    this.stuck = true;
+    this.lastTop = 0;
+    this.scrollEl.addEventListener('wheel', (evt) => {
+      if (evt.deltaY < 0) this.stuck = false;
+    }, { passive: true });
+    this.scrollEl.addEventListener('scroll', () => this.trackScroll());
+    this.growObserver = new ResizeObserver(() => { if (this.stuck) this.scrollToBottom(true); });
+    this.growObserver.observe(this.msgsEl);
+
+    this.buildComposer();
+  }
+
+  buildComposer() {
+    const wrap = this.el.createDiv({ cls: 'robchat-composer' });
+    const row = wrap.createDiv({ cls: 'robchat-input-row' });
+    row.createSpan({ cls: 'robchat-prompt', text: '❯' });
+    this.input = row.createEl('textarea', {
+      cls: 'robchat-input',
+      attr: {
+        rows: '1',
+        spellcheck: 'false',
+        placeholder: 'Message ' + this.agent.name + '…',
+      },
+    });
+    this.input.addEventListener('input', () => this.autosize());
+    this.input.addEventListener('keydown', (evt) => this.onInputKey(evt));
+
+    this.micBtn = row.createEl('button', { cls: 'robchat-icon-btn robchat-mic', attr: { 'aria-label': 'Voice input' } });
+    setIcon(this.micBtn, 'mic');
+    this.micBtn.addEventListener('click', (evt) => { evt.preventDefault(); this.toggleMic(); });
+
+    this.sendBtn = row.createEl('button', { cls: 'robchat-icon-btn robchat-send', attr: { 'aria-label': 'Send (Enter)' } });
+    setIcon(this.sendBtn, 'arrow-up');
+    this.sendBtn.addEventListener('click', (evt) => {
+      evt.preventDefault();
+      if (this.run) this.stop();
+      else this.submit();
+    });
+
+    const foot = wrap.createDiv({ cls: 'robchat-foot' });
+    this.footLeft = foot.createSpan({ cls: 'robchat-foot-left' });
+    foot.createDiv({ cls: 'robterm-spacer' });
+    foot.createSpan({ cls: 'robchat-foot-hint', text: 'Enter send · Shift+Enter newline · Esc stop · Ctrl+Shift+M terminal' });
+  }
+
+  show(visible) {
+    this.el.toggleClass('robchat-hidden', !visible);
+    if (visible && this.chat && this.chat.messages.length) this.scrollToBottom(true);
+  }
+
+  focus() {
+    if (this.input) this.input.focus();
+  }
+
+  autosize() {
+    this.input.style.height = 'auto';
+    this.input.style.height = Math.min(this.input.scrollHeight, 220) + 'px';
+  }
+
+  /* ---- chat lifecycle ---- */
+
+  setChat(chat) {
+    this.chat = chat;
+    this.view.chatIds[this.agent.id] = chat.id;
+    this.msgsEl.empty();
+    if (!chat.messages.length) this.renderEmpty();
+    for (const m of chat.messages) this.renderMessage(m);
+    this.updateHeader();
+    this.scrollToBottom(true);
+    this.view.requestSave();
+  }
+
+  newChat() {
+    if (this.run) this.stop();
+    this.setChat(this.blankChat());
+  }
+
+  updateHeader() {
+    const c = this.chat;
+    this.titleBtn.empty();
+    const icon = this.titleBtn.createSpan({ cls: 'robchat-title-icon' });
+    setIcon(icon, this.agent.icon);
+    this.titleBtn.createSpan({ cls: 'robchat-title-text', text: c.title || 'New ' + this.agent.name + ' chat' });
+    const caret = this.titleBtn.createSpan({ cls: 'robchat-title-caret' });
+    setIcon(caret, 'chevron-down');
+    this.titleBtn.setAttribute('aria-label', 'Chat history');
+
+    const claude = this.agent.id === 'claude';
+    this.modelChip.setText(c.model || 'default model');
+    this.modelChip.setAttribute('aria-label', 'Model');
+    const perms = claude ? CLAUDE_PERMISSIONS : CODEX_SANDBOXES;
+    const perm = perms.find((p) => p[0] === (c.perm || '')) || perms[0];
+    this.permChip.setText(perm[1]);
+    this.permChip.setAttribute('aria-label', (claude ? 'Permissions: ' : 'Sandbox: ') + perm[2]);
+    this.permChip.toggleClass('robchat-chip-warn', c.perm === 'bypassPermissions' || c.perm === 'danger-full-access');
+    this.footLeft.setText(this.agent.name + ' · ' + shortPath(c.cwd) + (c.sessionId ? '' : ' · new session'));
+    this.footLeft.setAttribute('aria-label', c.cwd);
+  }
+
+  showHistoryMenu(evt) {
+    const menu = new Menu();
+    menu.addItem((i) => i.setTitle('New chat').setIcon('plus').onClick(() => this.newChat()));
+    const list = this.plugin.chatStore.list(this.agent.id).slice(0, 20);
+    if (list.length) menu.addSeparator();
+    for (const c of list) {
+      menu.addItem((i) => {
+        i.setTitle((c.title || 'Untitled') + '  ·  ' + relTime(c.updated))
+          .setIcon(c.id === this.chat.id ? 'check' : 'message-square')
+          .onClick(() => {
+            if (c.id === this.chat.id) return;
+            const chat = this.plugin.chatStore.load(c.id);
+            if (!chat) { new Notice('RobTerminal: that chat file is gone.'); return; }
+            if (this.run) this.stop();
+            this.setChat(chat);
+          });
+      });
+    }
+    if (this.chat.messages.length) {
+      menu.addSeparator();
+      menu.addItem((i) => i.setTitle('Copy chat as Markdown').setIcon('copy').onClick(() => {
+        navigator.clipboard.writeText(this.chatMarkdown());
+        new Notice('Chat copied.');
+      }));
+      menu.addItem((i) => i.setTitle('Delete this chat').setIcon('trash').onClick(() => {
+        if (this.run) this.stop();
+        this.plugin.chatStore.remove(this.chat.id);
+        this.setChat(this.blankChat());
+      }));
+    }
+    menu.showAtMouseEvent(evt);
+  }
+
+  showModelMenu(evt) {
+    const menu = new Menu();
+    const claude = this.agent.id === 'claude';
+    const options = claude ? CLAUDE_MODELS.slice() : [['', 'Default (config.toml)']];
+    if (this.chat.model && !options.some((o) => o[0] === this.chat.model)) options.push([this.chat.model, this.chat.model]);
+    for (const [value, label] of options) {
+      menu.addItem((i) => i.setTitle(label).setIcon(value === (this.chat.model || '') ? 'check' : null)
+        .onClick(() => this.setModel(value)));
+    }
+    menu.addSeparator();
+    menu.addItem((i) => i.setTitle('Other: type /model <name>').setDisabled(true));
+    menu.showAtMouseEvent(evt);
+  }
+
+  showPermMenu(evt) {
+    const menu = new Menu();
+    const claude = this.agent.id === 'claude';
+    for (const [value, label, desc] of claude ? CLAUDE_PERMISSIONS : CODEX_SANDBOXES) {
+      menu.addItem((i) => i.setTitle(label + ' — ' + desc).setIcon(value === (this.chat.perm || '') ? 'check' : null)
+        .onClick(() => this.setPerm(value)));
+    }
+    menu.showAtMouseEvent(evt);
+  }
+
+  setModel(value) {
+    this.chat.model = value;
+    this.updateHeader();
+    this.plugin.chatStore.save(this.chat);
+  }
+
+  setPerm(value) {
+    this.chat.perm = value;
+    this.updateHeader();
+    this.plugin.chatStore.save(this.chat);
+  }
+
+  /* ---- composer ---- */
+
+  onInputKey(evt) {
+    evt.stopPropagation();
+    if (evt.isComposing) return;
+    const key = evt.key;
+    if (key === 'Enter' && !evt.shiftKey && !evt.ctrlKey && !evt.altKey) {
+      evt.preventDefault();
+      this.submit();
+      return;
+    }
+    if (key === 'Escape') {
+      if (this.run) { evt.preventDefault(); this.stop(); }
+      return;
+    }
+    if (evt.ctrlKey && evt.shiftKey && key.toLowerCase() === 'm') {
+      evt.preventDefault();
+      this.view.toggleSurface();
+      return;
+    }
+    const hist = this.plugin.settings.chatInputHistory || [];
+    const v = this.input.value;
+    const caret = this.input.selectionStart;
+    if (key === 'ArrowUp' && !v.slice(0, caret).includes('\n') && hist.length) {
+      evt.preventDefault();
+      this.histPos = Math.min(hist.length - 1, this.histPos + 1);
+      this.setInput(hist[hist.length - 1 - this.histPos]);
+    } else if (key === 'ArrowDown' && !v.slice(caret).includes('\n') && this.histPos >= 0) {
+      evt.preventDefault();
+      this.histPos -= 1;
+      this.setInput(this.histPos >= 0 ? hist[hist.length - 1 - this.histPos] : '');
+    }
+  }
+
+  setInput(text) {
+    this.input.value = text;
+    this.autosize();
+    this.input.setSelectionRange(text.length, text.length);
+  }
+
+  remember(text) {
+    const s = this.plugin.settings;
+    const hist = (s.chatInputHistory || []).filter((h) => h !== text);
+    hist.push(text);
+    s.chatInputHistory = hist.slice(-200);
+    this.histPos = -1;
+    this.plugin.saveSettingsSoon();
+  }
+
+  submit() {
+    const text = this.input.value.trim();
+    if (!text) return;
+    if (text.startsWith('!')) {
+      this.remember(text);
+      this.setInput('');
+      this.view.runInDrawer(text.slice(1).trim());
+      // Keep typing in the composer; click the drawer to type into the shell.
+      window.setTimeout(() => this.focus(), 60);
+      return;
+    }
+    if (text.startsWith('/') && this.slash(text)) {
+      this.remember(text);
+      this.setInput('');
+      return;
+    }
+    if (this.run) {
+      new Notice(this.agent.name + ' is still working — Esc stops it.');
+      return;
+    }
+    this.remember(text);
+    this.setInput('');
+    this.send(text);
+  }
+
+  /** Our own slash commands. Anything else goes to the agent untouched. */
+  slash(text) {
+    const [cmd, ...rest] = text.slice(1).split(/\s+/);
+    const arg = rest.join(' ').trim();
+    switch (cmd.toLowerCase()) {
+      case 'help':
+        this.note([
+          '**Chat commands**',
+          '',
+          '| Command | Does |',
+          '| --- | --- |',
+          '| `/new`, `/clear` | Start a fresh chat |',
+          '| `/model <name>` | Model for this chat (`/model` alone resets it) |',
+          '| `/perm <mode>` | ' + (this.agent.id === 'claude'
+            ? 'Permission mode: ' + CLAUDE_PERMISSIONS.map((p) => '`' + p[0] + '`').join(', ')
+            : 'Sandbox: ' + CODEX_SANDBOXES.filter((p) => p[0]).map((p) => '`' + p[0] + '`').join(', ')) + ' |',
+          '| `/cd <dir>` | New chat in another directory |',
+          '| `/terminal`, `/claude`, `/codex` | Switch view |',
+          '| `/drawer` | Show or hide the live terminal under the chat |',
+          '| `/stop` | Stop the running turn |',
+          '| `!<command>` | Run a command in the real terminal |',
+          '',
+          'Any other `/command` is passed to ' + this.agent.name + ' as-is.',
+        ].join('\n'));
+        return true;
+      case 'new':
+      case 'clear':
+        this.newChat();
+        return true;
+      case 'model':
+        this.setModel(arg);
+        this.note('Model: **' + (arg || 'default') + '**');
+        return true;
+      case 'perm':
+      case 'permission':
+      case 'sandbox': {
+        const list = this.agent.id === 'claude' ? CLAUDE_PERMISSIONS : CODEX_SANDBOXES;
+        const hit = list.find((p) => p[0].toLowerCase() === arg.toLowerCase() || p[1].toLowerCase() === arg.toLowerCase());
+        if (!hit) {
+          this.note('Unknown mode `' + arg + '`. Options: ' + list.map((p) => '`' + (p[0] || 'config') + '`').join(', '));
+        } else {
+          this.setPerm(hit[0]);
+          this.note('Now **' + hit[1] + '**: ' + hit[2]);
+        }
+        return true;
+      }
+      case 'cd': {
+        const dir = nodePath.resolve(this.chat.cwd || this.view.cwd, arg || this.view.cwd);
+        if (!exists(dir)) { this.note('No such directory: `' + dir + '`'); return true; }
+        this.view.cwd = dir;
+        this.view.updateTitle();
+        this.newChat();
+        return true;
+      }
+      case 'terminal':
+      case 'claude':
+      case 'codex':
+        this.view.setSurface(cmd.toLowerCase());
+        return true;
+      case 'drawer':
+        this.view.toggleDrawer();
+        return true;
+      case 'stop':
+        this.stop();
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  /* ---- running a turn ---- */
+
+  buildArgs(chat) {
+    if (this.agent.id === 'claude') {
+      const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+        '--permission-mode', chat.perm || 'auto'];
+      if (chat.model) args.push('--model', chat.model);
+      if (chat.sessionId) args.push('--resume', chat.sessionId);
+      return args;
+    }
+    const args = ['exec'];
+    if (chat.sessionId) args.push('resume');
+    args.push('--json', '--skip-git-repo-check');
+    if (chat.model) args.push('-m', chat.model);
+    if (chat.perm) args.push('-c', 'sandbox_mode="' + chat.perm + '"');
+    if (chat.sessionId) args.push(chat.sessionId);
+    args.push('-');
+    return args;
+  }
+
+  send(text) {
+    const chat = this.chat;
+    const s = this.plugin.settings;
+    if (!chat.messages.length) this.msgsEl.empty();
+    if (!chat.title) chat.title = text.replace(/\s+/g, ' ').slice(0, 60);
+    if (!chat.cwd) chat.cwd = this.view.cwd;
+
+    const user = { role: 'user', text, ts: Date.now() };
+    chat.messages.push(user);
+    this.renderMessage(user);
+
+    const turn = { role: 'assistant', agent: this.agent.id, parts: [], status: 'running', ts: Date.now() };
+    chat.messages.push(turn);
+    this.renderMessage(turn, true);
+    this.updateHeader();
+    this.scrollToBottom(true);
+
+    const exe = findAgentExe(this.agent.id, this.agent.id === 'claude' ? s.claudePath : s.codexPath);
+    const builder = new TurnBuilder(turn, {
+      onChange: (part, isNew) => (isNew ? this.appendPart(turn, part) : this.markDirty(part)),
+      onSession: (id) => {
+        if (id && chat.sessionId !== id) {
+          chat.sessionId = id;
+          if (this.chat === chat) this.updateHeader();
+        }
+      },
+    });
+
+    if (!exe) {
+      builder.addPart({ kind: 'error', text: 'Could not find `' + this.agent.id + '.exe`. Set its path under Settings → RobTerminal → AI chat.' });
+      turn.status = 'error';
+      this.finishTurn(turn);
+      return;
+    }
+
+    const run = new AgentRun({
+      exe,
+      args: this.buildArgs(chat),
+      cwd: chat.cwd,
+      prompt: text,
+      onEvent: (ev) => (this.agent.id === 'claude' ? builder.claude(ev) : builder.codex(ev)),
+      onExit: (code, stderr, stopped) => {
+        builder.finish(code, stderr, stopped);
+        if (this.run === run) this.run = null;
+        this.setRunning(false);
+        this.finishTurn(turn);
+        this.plugin.chatStore.save(chat);
+      },
+    });
+    this.run = run;
+    this.setRunning(true);
+    this.plugin.chatStore.save(chat);
+    run.start();
+  }
+
+  stop() {
+    if (this.run) this.run.stop();
+  }
+
+  setRunning(on) {
+    this.sendBtn.empty();
+    setIcon(this.sendBtn, on ? 'square' : 'arrow-up');
+    this.sendBtn.toggleClass('is-running', on);
+    this.sendBtn.setAttribute('aria-label', on ? 'Stop (Esc)' : 'Send (Enter)');
+    window.clearInterval(this.tick);
+    if (on) this.tick = window.setInterval(() => this.updateWorking(), 1000);
+    this.view.updateTitle();
+  }
+
+  /* ---- rendering ---- */
+
+  renderEmpty() {
+    const box = this.msgsEl.createDiv({ cls: 'robchat-empty' });
+    const icon = box.createDiv({ cls: 'robchat-empty-icon' });
+    setIcon(icon, this.agent.icon);
+    box.createDiv({ cls: 'robchat-empty-title', text: this.agent.name });
+    box.createDiv({ cls: 'robchat-empty-sub', text: 'in ' + (this.chat ? this.chat.cwd : this.view.cwd) });
+    const tips = box.createDiv({ cls: 'robchat-empty-tips' });
+    for (const t of [
+      'Answers render as Markdown: code blocks, tables, lists.',
+      '!git status runs in the real terminal under the chat.',
+      '/help lists chat commands. Ctrl+Shift+M flips to the plain terminal.',
+    ]) tips.createDiv({ text: t });
+  }
+
+  renderMessage(m, live) {
+    if (m.role === 'user') {
+      const row = this.msgsEl.createDiv({ cls: 'robchat-msg robchat-user' });
+      const bubble = row.createDiv({ cls: 'robchat-bubble' });
+      bubble.setText(m.text);
+      this.addCopy(row, () => m.text);
+      return row;
+    }
+    const row = this.msgsEl.createDiv({ cls: 'robchat-msg robchat-assistant' });
+    const head = row.createDiv({ cls: 'robchat-msg-head' });
+    const ic = head.createSpan({ cls: 'robchat-msg-icon' });
+    setIcon(ic, (AGENTS[m.agent] || this.agent).icon);
+    head.createSpan({ text: (AGENTS[m.agent] || this.agent).name });
+    m._partsEl = row.createDiv({ cls: 'robchat-parts' });
+    m._workEl = row.createDiv({ cls: 'robchat-working' });
+    m._workEl.createSpan({ cls: 'robchat-spinner' });
+    m._workLabel = m._workEl.createSpan({ cls: 'robchat-working-label', text: 'Thinking…' });
+    m._footEl = row.createDiv({ cls: 'robchat-msg-foot' });
+    m._el = row;
+    for (const p of m.parts || []) this.renderPart(m, p);
+    if (live) row.addClass('is-running');
+    else this.finishTurn(m);
+    return row;
+  }
+
+  addCopy(row, getText) {
+    const btn = row.createEl('button', { cls: 'robchat-msg-copy', attr: { 'aria-label': 'Copy' } });
+    setIcon(btn, 'copy');
+    btn.addEventListener('click', (evt) => {
+      evt.preventDefault();
+      navigator.clipboard.writeText(getText());
+      setIcon(btn, 'check');
+      window.setTimeout(() => setIcon(btn, 'copy'), 1200);
+    });
+    return btn;
+  }
+
+  appendPart(turn, part) {
+    if (!turn._partsEl) return;
+    this.renderPart(turn, part);
+    this.updateWorking();
+    if (this.stuck) this.scrollToBottom(true);
+  }
+
+  renderPart(turn, part) {
+    const host = turn._partsEl;
+    switch (part.kind) {
+      case 'text':
+        part._el = host.createDiv({ cls: 'robchat-text robchat-md' });
+        this.renderText(part);
+        break;
+      case 'thinking': {
+        const d = host.createEl('details', { cls: 'robchat-thinking' });
+        d.createEl('summary', { text: 'Thinking' });
+        part._el = d.createDiv({ cls: 'robchat-thinking-body' });
+        part._el.setText(part.text || '');
+        break;
+      }
+      case 'tool':
+        this.renderTool(host, part);
+        break;
+      case 'todo':
+        part._el = host.createDiv({ cls: 'robchat-todo robchat-md' });
+        this.renderText(part);
+        break;
+      case 'error': {
+        const e = host.createDiv({ cls: 'robchat-error' });
+        const ic = e.createSpan({ cls: 'robchat-error-icon' });
+        setIcon(ic, 'alert-triangle');
+        part._el = e.createDiv({ cls: 'robchat-error-text' });
+        part._el.setText(part.text || '');
+        break;
+      }
+      default:
+    }
+  }
+
+  renderTool(host, part) {
+    const d = host.createEl('details', { cls: 'robchat-tool' });
+    const sum = d.createEl('summary', { cls: 'robchat-tool-sum' });
+    part._dot = sum.createSpan({ cls: 'robchat-tool-dot' });
+    part._name = sum.createSpan({ cls: 'robchat-tool-name' });
+    part._arg = sum.createSpan({ cls: 'robchat-tool-arg' });
+    part._body = d.createDiv({ cls: 'robchat-tool-body robchat-md' });
+    part._details = d;
+    part._bodyStale = true;
+    d.addEventListener('toggle', () => {
+      if (d.open && part._bodyStale) this.renderToolBody(part);
+    });
+    this.updateToolHead(part);
+  }
+
+  updateToolHead(part) {
+    if (!part._dot) return;
+    part._dot.className = 'robchat-tool-dot is-' + (part.status || 'done');
+    part._name.setText(part.name || 'tool');
+    part._arg.setText(toolSummary(part.name, part.input));
+  }
+
+  async renderToolBody(part) {
+    part._bodyStale = false;
+    await this.renderInto(part, part._body, toolBodyMarkdown(part) || '_No details._', '_bodySeq');
+  }
+
+  async renderText(part) {
+    const md = part.kind === 'todo'
+      ? (part.items || []).map((t) => '- [' + (t.done ? 'x' : ' ') + '] ' + t.text).join('\n')
+      : part.text || '';
+    await this.renderInto(part, part._el, md, '_textSeq');
+  }
+
+  /** Renders off-DOM and swaps in, so streaming updates do not flicker. */
+  async renderInto(part, el, md, seqKey) {
+    const seq = (part[seqKey] || 0) + 1;
+    part[seqKey] = seq;
+    const tmp = document.createElement('div');
+    try {
+      await renderMd(this.plugin.pluginDir(), md, tmp);
+    } catch (err) {
+      tmp.setText(md);
+    }
+    if (part[seqKey] !== seq) return;
+    decorateCodeBlocks(tmp);
+    el.replaceChildren(...Array.from(tmp.childNodes));
+    if (this.stuck) this.scrollToBottom(true);
+  }
+
+  markDirty(part) {
+    this.dirty.add(part);
+    if (this.flushTimer) return;
+    this.flushTimer = window.setTimeout(() => {
+      this.flushTimer = 0;
+      const parts = Array.from(this.dirty);
+      this.dirty.clear();
+      for (const p of parts) this.refreshPart(p);
+      this.updateWorking();
+    }, 70);
+  }
+
+  refreshPart(part) {
+    switch (part.kind) {
+      case 'text':
+      case 'todo':
+        if (part._el) this.renderText(part);
+        break;
+      case 'thinking':
+      case 'error':
+        if (part._el) part._el.setText(part.text || '');
+        break;
+      case 'tool':
+        this.updateToolHead(part);
+        part._bodyStale = true;
+        if (part._details && part._details.open) this.renderToolBody(part);
+        break;
+      default:
+    }
+  }
+
+  updateWorking() {
+    const turn = this.chat && this.chat.messages[this.chat.messages.length - 1];
+    if (!turn || turn.role !== 'assistant' || !turn._workLabel || turn.status !== 'running') return;
+    const secs = Math.round((Date.now() - turn.ts) / 1000);
+    const running = turn.parts.filter((p) => p.kind === 'tool' && p.status === 'running').pop();
+    const label = running ? 'Running ' + running.name + '…' : turn.parts.length ? 'Working…' : 'Thinking…';
+    turn._workLabel.setText(label + '  ' + secs + 's');
+  }
+
+  finishTurn(turn) {
+    if (!turn._el) return;
+    // Flush any throttled render so the final text is on screen.
+    for (const p of Array.from(this.dirty)) this.refreshPart(p);
+    this.dirty.clear();
+    turn._el.removeClass('is-running');
+    turn._workEl.addClass('robchat-hidden');
+    turn._footEl.empty();
+    if (turn.status === 'running') turn.status = 'stopped'; // saved mid-turn, then reloaded
+    const bits = [];
+    if (turn.status === 'stopped') bits.push('stopped');
+    const m = turn.meta || {};
+    if (m.ms) bits.push((m.ms / 1000).toFixed(1) + 's');
+    if (m.cost) bits.push('$' + m.cost.toFixed(m.cost < 0.1 ? 3 : 2));
+    if (m.usage && m.usage.output_tokens) bits.push(m.usage.output_tokens + ' tokens out');
+    if (turn.model) bits.push(turn.model);
+    turn._footEl.createSpan({ cls: 'robchat-meta', text: bits.join(' · ') });
+    this.addCopy(turn._footEl, () => turn.parts.filter((p) => p.kind === 'text').map((p) => p.text).join('\n\n'));
+  }
+
+  /** A local, unsaved message from the plugin itself (help, confirmations). */
+  note(markdown) {
+    if (!this.chat.messages.length) this.msgsEl.empty();
+    const row = this.msgsEl.createDiv({ cls: 'robchat-msg robchat-note' });
+    const part = { kind: 'text', text: markdown };
+    part._el = row.createDiv({ cls: 'robchat-text robchat-md' });
+    this.renderText(part);
+    this.scrollToBottom(true);
+  }
+
+  chatMarkdown() {
+    const out = ['# ' + (this.chat.title || 'Chat'), ''];
+    for (const m of this.chat.messages) {
+      if (m.role === 'user') {
+        out.push('**You:**', '', m.text, '');
+      } else {
+        out.push('**' + (AGENTS[m.agent] || this.agent).name + ':**', '');
+        for (const p of m.parts) {
+          if (p.kind === 'text') out.push(p.text, '');
+          else if (p.kind === 'tool') out.push('> ' + p.name + ': `' + toolSummary(p.name, p.input).replace(/`/g, "'") + '`', '');
+          else if (p.kind === 'error') out.push('> [!error]\n> ' + p.text.replace(/\n/g, '\n> '), '');
+        }
+      }
+    }
+    return out.join('\n');
+  }
+
+  onTranscriptClick(evt) {
+    const a = evt.target && evt.target.closest && evt.target.closest('a.internal-link');
+    if (!a) return;
+    evt.preventDefault();
+    const href = a.getAttribute('data-href') || a.getAttribute('href');
+    if (href) this.app.workspace.openLinkText(href, '', evt.ctrlKey || evt.metaKey);
+  }
+
+  nearBottom() {
+    const s = this.scrollEl;
+    return s.scrollHeight - s.scrollTop - s.clientHeight < 60;
+  }
+
+  scrollToBottom(force) {
+    if (!force && !this.nearBottom()) return;
+    this.stuck = true;
+    window.requestAnimationFrame(() => {
+      // The user may have scrolled up since the request, before the browser
+      // delivered the scroll event, so check the position again here.
+      this.trackScroll();
+      if (!this.stuck) return;
+      this.scrollEl.scrollTop = this.scrollEl.scrollHeight;
+      this.lastTop = this.scrollEl.scrollTop;
+    });
+  }
+
+  // Upward movement that isn't a clamp to the bottom (content shrinking) is
+  // the user scrolling up: release the pin. Moving down to the bottom re-pins.
+  trackScroll() {
+    const s = this.scrollEl;
+    const top = s.scrollTop;
+    const gap = s.scrollHeight - top - s.clientHeight;
+    if (top < this.lastTop - 1 && gap > 4) this.stuck = false;
+    else if (gap < 30 && top >= this.lastTop) this.stuck = true;
+    this.lastTop = top;
+  }
+
+  /* ---- voice ---- */
+
+  setMicState(state) {
+    this.micBtn.removeClass('is-recording', 'is-busy');
+    if (state === 'rec') this.micBtn.addClass('is-recording');
+    if (state === 'busy') this.micBtn.addClass('is-busy');
+    this.micBtn.empty();
+    setIcon(this.micBtn, state === 'busy' ? 'loader' : state === 'rec' ? 'square' : 'mic');
+    this.micBtn.setAttribute('aria-label',
+      state === 'rec' ? 'Stop and transcribe' : state === 'busy' ? 'Transcribing…' : 'Voice input');
+  }
+
+  async toggleMic() {
+    if (this.micBusy) return;
+    if (this.rec) {
+      const rec = this.rec;
+      this.rec = null;
+      window.cancelAnimationFrame(this.levelRaf);
+      this.micBtn.style.removeProperty('--robchat-level');
+      this.micBusy = true;
+      this.setMicState('busy');
+      try {
+        const pcm = rec.stop();
+        if (pcm.length < 16000 * 0.3) return;
+        const text = await this.plugin.speech().transcribe(pcm);
+        if (!text) { new Notice('RobTerminal: heard nothing.'); return; }
+        this.insertText(text);
+        if (this.plugin.settings.voiceAutoSend) this.submit();
+      } catch (err) {
+        new Notice('RobTerminal voice: ' + err.message, 8000);
+      } finally {
+        this.micBusy = false;
+        this.setMicState('idle');
+      }
+      return;
+    }
+
+    const stt = this.plugin.speech();
+    if (!stt) {
+      new Notice('RobTerminal: voice input needs a speech server. Set it under Settings → RobTerminal → Voice.', 8000);
+      return;
+    }
+    // Load the model while the user talks; the first start takes a few seconds.
+    if (!stt.desc) {
+      stt.start().then(
+        (desc) => { if (desc) new Notice('Speech model ready: ' + desc, 2500); },
+        (err) => new Notice('RobTerminal voice: ' + err.message, 8000),
+      );
+    }
+    const rec = new MicRecorder();
+    try {
+      await rec.start();
+    } catch (err) {
+      new Notice('RobTerminal: microphone unavailable — ' + err.message, 8000);
+      return;
+    }
+    this.rec = rec;
+    this.setMicState('rec');
+    const pump = () => {
+      if (this.rec !== rec) return;
+      this.micBtn.style.setProperty('--robchat-level', String(Math.min(1, rec.level * 8)));
+      this.levelRaf = window.requestAnimationFrame(pump);
+    };
+    pump();
+  }
+
+  insertText(text) {
+    const el = this.input;
+    const start = el.selectionStart;
+    const end = el.selectionEnd;
+    const before = el.value.slice(0, start);
+    const sep = before && !/\s$/.test(before) ? ' ' : '';
+    el.value = before + sep + text + el.value.slice(end);
+    const pos = start + sep.length + text.length;
+    el.setSelectionRange(pos, pos);
+    this.autosize();
+    el.focus();
+  }
+
+  dispose() {
+    if (this.growObserver) this.growObserver.disconnect();
+    if (this.run) this.run.stop();
+    if (this.rec) { this.rec.release(); this.rec = null; }
+    window.clearInterval(this.tick);
+    window.clearTimeout(this.flushTimer);
+    window.cancelAnimationFrame(this.levelRaf);
+    this.plugin.chatStore.flush(true);
+  }
+}
+
+/* ------------------------------------------------------------------ *
  * Terminal view
  * ------------------------------------------------------------------ */
 
@@ -556,25 +2332,45 @@ class RobTerminalView extends ItemView {
     this.shellPid = 0;
     this.prefixArmed = false;
     this.prefixTimer = 0;
+    // 'terminal' | 'claude' | 'codex'
+    this.surface = 'terminal';
+    this.lastChat = 'claude';
+    this.chatIds = {};
+    this.panels = {};
+    this.drawerOpen = false;
   }
 
   getViewType() { return VIEW_TYPE_ROBTERM; }
 
   getDisplayText() {
     const dir = nodePath.basename(this.cwd) || this.cwd;
+    if (this.surface !== 'terminal') return AGENTS[this.surface].name + ': ' + dir;
     return (this.elevated ? 'Admin: ' : '') + dir;
   }
 
-  getIcon() { return this.elevated ? 'shield' : 'terminal'; }
+  getIcon() {
+    if (this.surface !== 'terminal') return AGENTS[this.surface].icon;
+    return this.elevated ? 'shield' : 'terminal';
+  }
 
   getState() {
-    return { cwd: this.cwd, profileId: this.profileId, elevated: this.elevated };
+    return {
+      cwd: this.cwd,
+      profileId: this.profileId,
+      elevated: this.elevated,
+      surface: this.surface,
+      chatIds: Object.assign({}, this.chatIds),
+      drawerOpen: this.drawerOpen,
+    };
   }
 
   async setState(state, result) {
     if (state) {
       if (state.cwd) this.cwd = state.cwd;
       if (state.profileId) this.profileId = state.profileId;
+      if (state.surface && (state.surface === 'terminal' || AGENTS[state.surface])) this.surface = state.surface;
+      if (state.chatIds) this.chatIds = Object.assign({}, state.chatIds);
+      if (state.drawerOpen !== undefined) this.drawerOpen = !!state.drawerOpen;
       // Never silently re-elevate on workspace restore; that would fire a UAC
       // prompt the user did not ask for.
       this.elevated = false;
@@ -588,17 +2384,129 @@ class RobTerminalView extends ItemView {
     root.addClass('robterm-root');
 
     this.buildToolbar(root);
+    this.chatHost = root.createDiv({ cls: 'robchat-host' });
     this.termEl = root.createDiv({ cls: 'robterm-term' });
 
+    // Obsidian's hotkey manager wins the capture phase on window, so while
+    // the terminal owns the keyboard we suppress global hotkeys via a Scope
+    // (see claimKeyboard). Tracked by focus, not by active-leaf, so it also
+    // covers popout windows. Only the xterm surface claims it: in the chat
+    // composer Obsidian's own hotkeys keep working.
+    this.registerDomEvent(this.contentEl, 'focusin', (evt) => {
+      if (this.termEl.contains(evt.target)) this.plugin.claimKeyboard(this);
+      else this.plugin.releaseKeyboard(this);
+    });
+    this.registerDomEvent(this.contentEl, 'focusout', (evt) => {
+      const next = evt.relatedTarget;
+      if (!next || !this.termEl.contains(next)) this.plugin.releaseKeyboard(this);
+    });
+
     // setState arrives right after onOpen, so let it land before we spawn.
-    window.setTimeout(() => this.boot(), 0);
+    window.setTimeout(() => this.setSurface(this.surface, true), 0);
+  }
+
+  /* ---------------- surfaces: terminal / Claude / Codex ---------------- */
+
+  setSurface(surface, initial) {
+    if (surface !== 'terminal' && !AGENTS[surface]) surface = 'terminal';
+    this.surface = surface;
+    if (surface !== 'terminal') this.lastChat = surface;
+    const chat = surface !== 'terminal';
+    this.contentEl.toggleClass('robterm-is-chat', chat);
+    for (const [id, btn] of Object.entries(this.segButtons || {})) btn.toggleClass('is-active', id === surface);
+
+    if (chat) {
+      if (!this.panels[surface]) this.panels[surface] = new ChatPanel(this, surface, this.chatHost);
+      for (const [id, panel] of Object.entries(this.panels)) panel.show(id === surface);
+    } else {
+      for (const panel of Object.values(this.panels)) panel.show(false);
+    }
+    this.layoutDrawer();
+    this.updateTitle();
+    if (!initial) this.requestSave();
+    window.setTimeout(() => this.focusActive(), 0);
+  }
+
+  toggleSurface() {
+    this.setSurface(this.surface === 'terminal' ? this.lastChat || 'claude' : 'terminal');
+  }
+
+  /** In chat mode the live terminal can sit under the chat as a drawer. */
+  layoutDrawer() {
+    const chat = this.surface !== 'terminal';
+    const showTerm = !chat || this.drawerOpen;
+    this.termEl.toggleClass('robterm-drawer', chat && this.drawerOpen);
+    this.termEl.toggleClass('robchat-hidden', !showTerm);
+    if (this.drawerBtn) this.drawerBtn.toggleClass('is-active', this.drawerOpen);
+    if (showTerm) {
+      this.ensureTerminal();
+      this.scheduleFit();
+    }
+  }
+
+  toggleDrawer(force) {
+    this.drawerOpen = force === undefined ? !this.drawerOpen : !!force;
+    if (this.surface === 'terminal') {
+      this.setSurface(this.lastChat || 'claude');
+      return;
+    }
+    this.layoutDrawer();
+    this.requestSave();
+  }
+
+  /** `!cmd` from the chat composer: run it in the real shell. */
+  runInDrawer(cmd) {
+    if (this.surface !== 'terminal' && !this.drawerOpen) this.toggleDrawer(true);
+    this.ensureTerminal();
+    if (this.exited) this.restart();
+    if (!cmd) {
+      this.focusTerm();
+      return;
+    }
+    if (this.bridge) this.bridge.write(cmd + '\r');
+  }
+
+  ensureTerminal() {
+    if (!this.term && !this.booted) {
+      this.booted = true;
+      this.boot();
+    }
+  }
+
+  focusActive() {
+    if (this.surface === 'terminal') this.focusTerm();
+    else if (this.panels[this.surface]) this.panels[this.surface].focus();
+  }
+
+  requestSave() {
+    if (this.app.workspace && typeof this.app.workspace.requestSaveLayout === 'function') {
+      this.app.workspace.requestSaveLayout();
+    }
   }
 
   buildToolbar(root) {
     const bar = root.createDiv({ cls: 'robterm-toolbar' });
+
+    const seg = bar.createDiv({ cls: 'robterm-seg' });
+    this.segButtons = {};
+    const segBtn = (id, icon, label, tip) => {
+      const b = seg.createEl('button', { cls: 'robterm-seg-btn', attr: { 'aria-label': tip } });
+      const ic = b.createSpan({ cls: 'robterm-seg-icon' });
+      setIcon(ic, icon);
+      b.createSpan({ cls: 'robterm-seg-label', text: label });
+      b.addEventListener('click', (evt) => {
+        evt.preventDefault();
+        this.setSurface(id);
+      });
+      this.segButtons[id] = b;
+    };
+    segBtn('terminal', 'terminal', 'Terminal', 'Plain terminal (Ctrl+Shift+M toggles)');
+    segBtn('claude', AGENTS.claude.icon, 'Claude', 'Claude Code chat');
+    segBtn('codex', AGENTS.codex.icon, 'Codex', 'Codex chat');
+
     this.statusEl = bar.createSpan({ cls: 'robterm-status' });
     this.prefixEl = bar.createSpan({ cls: 'robterm-prefix hidden', text: 'prefix' });
-    this.titleEl = bar.createSpan({ cls: 'robterm-cwd' });
+    this.titleEl = bar.createSpan({ cls: 'robterm-cwd robterm-term-only' });
     bar.createDiv({ cls: 'robterm-spacer' });
 
     this.searchWrap = bar.createDiv({ cls: 'robterm-search hidden' });
@@ -618,22 +2526,24 @@ class RobTerminalView extends ItemView {
       }
     });
 
-    const button = (icon, tip, fn) => {
-      const el = bar.createEl('button', { cls: 'robterm-btn' });
+    const button = (icon, tip, fn, cls) => {
+      const el = bar.createEl('button', { cls: 'robterm-btn' + (cls ? ' ' + cls : '') });
       setIcon(el, icon);
       el.setAttribute('aria-label', tip);
       el.addEventListener('click', (evt) => {
         evt.preventDefault();
         fn();
-        this.focusTerm();
+        this.focusActive();
       });
+      return el;
     };
 
-    button('search', 'Find (Ctrl+Shift+F)', () => this.toggleSearch());
+    this.drawerBtn = button('square-terminal', 'Show the live terminal under the chat', () => this.toggleDrawer(), 'robterm-chat-only');
+    button('search', 'Find (Ctrl+Shift+F)', () => this.toggleSearch(), 'robterm-term-only');
     button('external-link', 'Open this directory in a real console window', () =>
       launchExternal(this.cwd, this.plugin.profileById(this.profileId)));
     button('folder-open', 'Reveal in File Explorer', () => revealInExplorer(this.cwd));
-    button('rotate-ccw', 'Restart session (Ctrl+Shift+R)', () => this.restart());
+    button('rotate-ccw', 'Restart terminal session (Ctrl+Shift+R)', () => this.restart(), 'robterm-term-only');
   }
 
   /* ---------------- lifecycle ---------------- */
@@ -694,16 +2604,6 @@ class RobTerminalView extends ItemView {
     });
     this.termEl.addEventListener('mousedown', () => this.focusTerm());
 
-    // Obsidian's hotkey manager wins the capture phase on window, so while
-    // the terminal owns the keyboard we suppress global hotkeys via a Scope
-    // (see claimKeyboard). Tracked by focus, not by active-leaf, so it also
-    // covers popout windows.
-    this.registerDomEvent(this.contentEl, 'focusin', () => this.plugin.claimKeyboard(this));
-    this.registerDomEvent(this.contentEl, 'focusout', (evt) => {
-      const next = evt.relatedTarget;
-      if (!next || !this.contentEl.contains(next)) this.plugin.releaseKeyboard(this);
-    });
-
     this.term.onData((d) => { if (this.bridge) this.bridge.write(d); });
     this.term.onBinary((d) => { if (this.bridge) this.bridge.writeBinary(d); });
     this.term.onResize(({ cols, rows }) => { if (this.bridge) this.bridge.resize(cols, rows); });
@@ -759,7 +2659,8 @@ class RobTerminalView extends ItemView {
         this.exited = false;
         this.setStatus('live', this.elevated ? 'admin' : 'live');
         this.scheduleFit();
-        this.focusTerm();
+        // A drawer booting under the chat must not steal the composer's focus.
+        if (this.surface === 'terminal') this.focusTerm();
         break;
       case 'exit':
         this.exited = true;
@@ -793,6 +2694,10 @@ class RobTerminalView extends ItemView {
   }
 
   restart() {
+    if (!this.term) {
+      this.ensureTerminal();
+      return;
+    }
     if (this.bridge) {
       this.bridge.dispose();
       this.bridge = null;
@@ -806,7 +2711,7 @@ class RobTerminalView extends ItemView {
   changeDirectory(dir) {
     this.cwd = dir;
     this.updateTitle();
-    this.restart();
+    if (this.term) this.restart();
   }
 
   /* ---------------- keys ---------------- */
@@ -851,6 +2756,7 @@ class RobTerminalView extends ItemView {
       }
       if (key === 'f') { this.toggleSearch(); return false; }
       if (key === 'r') { this.restart(); return false; }
+      if (key === 'm') { this.toggleSurface(); return false; }
       if (key === 'n') {
         this.plugin.openTerminal({ dir: this.cwd, mode: 'split', profileId: this.profileId });
         return false;
@@ -934,7 +2840,7 @@ class RobTerminalView extends ItemView {
   onResize() { this.scheduleFit(); }
 
   focusTerm() {
-    if (this.term) this.term.focus();
+    if (this.term && !this.termEl.hasClass('robchat-hidden')) this.term.focus();
   }
 
   setStatus(cls, label) {
@@ -972,6 +2878,8 @@ class RobTerminalView extends ItemView {
   async onClose() {
     this.plugin.releaseKeyboard(this);
     window.clearTimeout(this.prefixTimer);
+    for (const panel of Object.values(this.panels)) panel.dispose();
+    this.panels = {};
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
@@ -1006,11 +2914,15 @@ class RobTerminalPlugin extends Plugin {
       return;
     }
 
+    this.chatStore = new ChatStore(nodePath.join(this.pluginDir(), 'chats'));
+    this.app.workspace.onLayoutReady(() => loadChatLibs());
     this.registerView(VIEW_TYPE_ROBTERM, (leaf) => new RobTerminalView(leaf, this));
 
     if (this.settings.showRibbonIcon) {
       this.addRibbonIcon('terminal', 'RobTerminal: open terminal here', () =>
         this.openTerminal({ mode: 'split' }));
+      this.addRibbonIcon(AGENTS.claude.icon, 'RobTerminal: open AI chat (Claude / Codex)', () =>
+        this.openTerminal({ mode: 'split', surface: 'claude' }));
     }
 
     this.registerCommands();
@@ -1028,6 +2940,11 @@ class RobTerminalPlugin extends Plugin {
       this.app.keymap.popScope(this.termScope);
       this.termScope = null;
     }
+    if (this.chatStore) this.chatStore.flush(true);
+    if (this.stt) {
+      this.stt.dispose();
+      this.stt = null;
+    }
   }
 
   /* ---------------- settings ---------------- */
@@ -1037,7 +2954,28 @@ class RobTerminalPlugin extends Plugin {
   }
 
   async saveSettings() {
+    window.clearTimeout(this.saveTimer);
     await this.saveData(this.settings);
+  }
+
+  /** Debounced save for chatty state such as composer history. */
+  saveSettingsSoon() {
+    window.clearTimeout(this.saveTimer);
+    this.saveTimer = window.setTimeout(() => this.saveData(this.settings), 1500);
+  }
+
+  /** The speech-to-text server, or null when none is configured. */
+  speech() {
+    const def = defaultSttPaths();
+    const python = this.settings.sttPython || def.python;
+    const script = this.settings.sttScript || def.script;
+    if (!exists(python) || !exists(script)) return null;
+    if (this.stt && (this.stt.python !== python || this.stt.script !== script)) {
+      this.stt.dispose();
+      this.stt = null;
+    }
+    if (!this.stt) this.stt = new SttServer(python, script);
+    return this.stt;
   }
 
   /* ---------------- paths and profiles ---------------- */
@@ -1075,7 +3013,8 @@ class RobTerminalPlugin extends Plugin {
 
   scopeCommandIds() {
     const ids = Object.keys(DEFAULT_COMMAND_HOTKEYS)
-      .concat(['terminal-new-tab', 'terminal-popout-window', 'reveal-in-explorer', 'clear-terminal']);
+      .concat(['terminal-new-tab', 'terminal-popout-window', 'reveal-in-explorer', 'clear-terminal',
+        'chat-claude', 'chat-codex', 'toggle-surface']);
     for (const profile of this.profiles || []) ids.push('open-profile-' + profile.id);
     return ids;
   }
@@ -1191,7 +3130,7 @@ class RobTerminalPlugin extends Plugin {
       if (existing) {
         workspace.revealLeaf(existing.leaf);
         existing.changeDirectory(dir);
-        existing.focusTerm();
+        existing.setSurface(opts.surface || existing.surface);
         return;
       }
     }
@@ -1204,7 +3143,11 @@ class RobTerminalPlugin extends Plugin {
     await leaf.setViewState({
       type: VIEW_TYPE_ROBTERM,
       active: true,
-      state: { cwd: dir, profileId: opts.profileId || this.settings.defaultProfile },
+      state: {
+        cwd: dir,
+        profileId: opts.profileId || this.settings.defaultProfile,
+        surface: opts.surface || 'terminal',
+      },
     });
     workspace.revealLeaf(leaf);
 
@@ -1302,6 +3245,29 @@ class RobTerminalPlugin extends Plugin {
       callback: () => revealInExplorer(this.contextDir()),
     });
 
+    this.addCommand({
+      id: 'chat-claude',
+      name: 'Open Claude chat below current note',
+      callback: () => this.openTerminal({ mode: 'split', surface: 'claude' }),
+    });
+
+    this.addCommand({
+      id: 'chat-codex',
+      name: 'Open Codex chat below current note',
+      callback: () => this.openTerminal({ mode: 'split', surface: 'codex' }),
+    });
+
+    this.addCommand({
+      id: 'toggle-surface',
+      name: 'Toggle plain terminal / chat view in the active pane',
+      checkCallback: (checking) => {
+        const view = this.activeTerminal();
+        if (!view) return false;
+        if (!checking) view.toggleSurface();
+        return true;
+      },
+    });
+
     // One command per detected shell so any of them can get its own hotkey.
     for (const profile of this.profiles) {
       this.addCommand({
@@ -1346,6 +3312,13 @@ class RobTerminalPlugin extends Plugin {
         .setTitle('As Administrator (UAC)')
         .setIcon('shield')
         .onClick(() => this.openTerminal({ dir, mode: 'split', elevated: true })));
+      sub.addSeparator();
+      for (const agent of Object.values(AGENTS)) {
+        sub.addItem((s) => s
+          .setTitle(agent.name + ' chat')
+          .setIcon(agent.icon)
+          .onClick(() => this.openTerminal({ dir, mode: 'split', surface: agent.id })));
+      }
       sub.addSeparator();
       for (const profile of this.profiles) {
         sub.addItem((s) => s
@@ -1518,6 +3491,115 @@ class RobTerminalSettingTab extends PluginSettingTab {
           await this.plugin.saveSettings();
         }));
 
+    containerEl.createEl('h3', { text: 'AI chat' });
+    containerEl.createEl('p', {
+      cls: 'robterm-hint',
+      text: 'The Claude and Codex tabs run the real CLIs headless (claude -p, codex exec) with JSON ' +
+        'output and render the answers with Obsidian’s Markdown renderer. Each chat resumes its own ' +
+        'session. Chats are saved under the plugin folder in chats/. These defaults apply to new chats; ' +
+        'the chips in a chat’s header change that chat only.',
+    });
+
+    const exeSetting = (name, key, id) => {
+      const found = findAgentExe(id, '');
+      new Setting(containerEl)
+        .setName(name)
+        .setDesc(found ? 'Detected: ' + found : 'Not found on PATH — set the full path.')
+        .addText((text) => text
+          .setPlaceholder(found || id + '.exe')
+          .setValue(this.plugin.settings[key])
+          .onChange(async (value) => {
+            this.plugin.settings[key] = value.trim();
+            await this.plugin.saveSettings();
+          }));
+    };
+    exeSetting('Claude Code executable', 'claudePath', 'claude');
+    exeSetting('Codex executable', 'codexPath', 'codex');
+
+    new Setting(containerEl)
+      .setName('Claude permission mode')
+      .setDesc('Headless Claude cannot ask you, so a tool that needs approval is either auto-judged or denied.')
+      .addDropdown((drop) => {
+        for (const [value, label, desc] of CLAUDE_PERMISSIONS) drop.addOption(value, label + ' — ' + desc);
+        drop.setValue(this.plugin.settings.claudePermission);
+        drop.onChange(async (value) => {
+          this.plugin.settings.claudePermission = value;
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName('Claude model')
+      .addDropdown((drop) => {
+        for (const [value, label] of CLAUDE_MODELS) drop.addOption(value, label);
+        drop.setValue(this.plugin.settings.claudeModel);
+        drop.onChange(async (value) => {
+          this.plugin.settings.claudeModel = value;
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName('Codex sandbox')
+      .addDropdown((drop) => {
+        for (const [value, label, desc] of CODEX_SANDBOXES) drop.addOption(value, label + ' — ' + desc);
+        drop.setValue(this.plugin.settings.codexSandbox);
+        drop.onChange(async (value) => {
+          this.plugin.settings.codexSandbox = value;
+          await this.plugin.saveSettings();
+        });
+      });
+
+    new Setting(containerEl)
+      .setName('Codex model')
+      .setDesc('Empty uses the model from ~/.codex/config.toml.')
+      .addText((text) => text
+        .setPlaceholder('config default')
+        .setValue(this.plugin.settings.codexModel)
+        .onChange(async (value) => {
+          this.plugin.settings.codexModel = value.trim();
+          await this.plugin.saveSettings();
+        }));
+
+    containerEl.createEl('h3', { text: 'Voice' });
+    const sttDef = defaultSttPaths();
+    containerEl.createEl('p', {
+      cls: 'robterm-hint',
+      text: 'The mic button records locally and sends 16 kHz audio to a speech-to-text process that ' +
+        'speaks the jarvis-voice stt_server.py protocol (faster-whisper). Nothing leaves this machine. ' +
+        (sttDef.script ? 'Found jarvis-voice, so the defaults below already work.' : 'jarvis-voice was not found; set both paths.'),
+    });
+
+    new Setting(containerEl)
+      .setName('Speech Python')
+      .addText((text) => text
+        .setPlaceholder(sttDef.python || 'path\\to\\python.exe')
+        .setValue(this.plugin.settings.sttPython)
+        .onChange(async (value) => {
+          this.plugin.settings.sttPython = value.trim();
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('Speech server script')
+      .addText((text) => text
+        .setPlaceholder(sttDef.script || 'path\\to\\stt_server.py')
+        .setValue(this.plugin.settings.sttScript)
+        .onChange(async (value) => {
+          this.plugin.settings.sttScript = value.trim();
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('Send after dictation')
+      .setDesc('Off: the transcript lands in the box for you to check. On: it is sent straight away.')
+      .addToggle((t) => t
+        .setValue(this.plugin.settings.voiceAutoSend)
+        .onChange(async (value) => {
+          this.plugin.settings.voiceAutoSend = value;
+          await this.plugin.saveSettings();
+        }));
+
     containerEl.createEl('h3', { text: 'Keyboard' });
 
     new Setting(containerEl)
@@ -1554,6 +3636,7 @@ class RobTerminalSettingTab extends PluginSettingTab {
       ['Ctrl+Shift+F', 'Find in scrollback'],
       ['Ctrl+Shift+R', 'Restart this terminal'],
       ['Ctrl+Shift+N', 'New terminal in the same directory'],
+      ['Ctrl+Shift+M', 'Flip between the plain terminal and the chat view'],
     ];
     for (const [key, desc] of rows) {
       const li = list.createEl('li');
@@ -1570,3 +3653,7 @@ class RobTerminalSettingTab extends PluginSettingTab {
 
 module.exports = RobTerminalPlugin;
 module.exports.default = RobTerminalPlugin;
+// For tests run outside Obsidian; the plugin itself never reads these.
+module.exports._internals = {
+  AgentRun, TurnBuilder, ChatStore, SttServer, toolBodyMarkdown, toolSummary, resampleTo16k, findAgentExe,
+};

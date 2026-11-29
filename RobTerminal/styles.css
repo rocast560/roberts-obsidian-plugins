@@ -7,6 +7,29 @@
   padding: 0;
   overflow: hidden;
   background-color: var(--background-primary);
+  container-type: inline-size;
+}
+
+/* Narrow panes (the usual side split): icon-only switch, compact header. */
+@container (max-width: 460px) {
+  .robterm-seg-label,
+  .robchat-foot-hint {
+    display: none;
+  }
+
+  .robterm-seg-btn {
+    padding: 0 7px;
+  }
+
+  .robchat-chip {
+    padding: 0 6px;
+  }
+}
+
+@container (max-width: 340px) {
+  .robchat-chip {
+    display: none;
+  }
 }
 
 /* Obsidian pads view content by default; a terminal wants the whole pane. */
@@ -169,6 +192,1053 @@
   border: none;
   box-shadow: none;
   background: transparent;
+}
+
+.robterm-status:empty {
+  display: none;
+}
+
+/* ---------------- surface switch: Terminal / Claude / Codex ---------------- */
+
+.robterm-seg {
+  display: flex;
+  flex: 0 0 auto;
+  padding: 2px;
+  gap: 2px;
+  border-radius: var(--radius-s, 4px);
+  background-color: var(--background-modifier-hover);
+}
+
+.robterm-seg-btn {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 3px;
+  box-shadow: none;
+  background-color: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.robterm-seg-btn:hover {
+  color: var(--text-normal);
+}
+
+.robterm-seg-btn.is-active {
+  background-color: var(--background-primary);
+  color: var(--text-normal);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.15);
+}
+
+.robterm-seg-icon {
+  display: flex;
+}
+
+.robterm-seg-icon .svg-icon {
+  width: 12px;
+  height: 12px;
+}
+
+.robterm-root.robterm-is-chat .robterm-term-only,
+.robterm-root:not(.robterm-is-chat) .robterm-chat-only {
+  display: none;
+}
+
+.robterm-root.robterm-is-chat .robterm-status:not(.robterm-status-dead) {
+  display: none;
+}
+
+.robterm-btn.is-active {
+  background-color: var(--background-modifier-hover);
+  color: var(--interactive-accent);
+}
+
+/* The live terminal under a chat. */
+.robterm-term.robterm-drawer {
+  flex: 0 0 34%;
+  min-height: 120px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.robchat-hidden,
+.robterm-term.robchat-hidden {
+  display: none !important;
+}
+
+/* ---------------- chat ---------------- */
+
+/*
+ * The chat has one fixed look of its own, like a chat app: it does not follow the
+ * vault theme. The Obsidian variables the chat rules below use are redefined
+ * here, so every chat element picks up this palette. Only light/dark follows
+ * Obsidian's base mode.
+ */
+.robchat {
+  --rc-bg: #212121;
+  --rc-surface: #2a2a2a;
+  --rc-bubble: #303030;
+  --rc-border: rgba(255, 255, 255, 0.1);
+  --rc-border-strong: rgba(255, 255, 255, 0.18);
+  --rc-hover: rgba(255, 255, 255, 0.07);
+  --rc-text: #ececec;
+  --rc-muted: #b4b4b4;
+  --rc-faint: #8e8e8e;
+  --rc-link: #7cacf8;
+  --rc-inline-code-bg: rgba(255, 255, 255, 0.09);
+  --rc-code-bg: #171717;
+  --rc-code-head: #2f2f2f;
+  --rc-code-text: #e6e6e6;
+  --rc-th-bg: rgba(255, 255, 255, 0.05);
+  --rc-btn: #ececec;
+  --rc-btn-text: #171717;
+  --rc-font: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+  --rc-mono: "Cascadia Code", "Cascadia Mono", Consolas, "SF Mono", Menlo, "Courier New", monospace;
+
+  --background-primary: var(--rc-bg);
+  --background-secondary: var(--rc-surface);
+  --background-secondary-alt: var(--rc-bubble);
+  --background-modifier-border: var(--rc-border);
+  --background-modifier-border-hover: var(--rc-border-strong);
+  --background-modifier-hover: var(--rc-hover);
+  --text-normal: var(--rc-text);
+  --text-muted: var(--rc-muted);
+  --text-faint: var(--rc-faint);
+  --text-accent: var(--rc-text);
+  --interactive-accent: var(--rc-btn);
+  --interactive-accent-hover: var(--rc-muted);
+  --text-on-accent: var(--rc-btn-text);
+  --font-monospace: var(--rc-mono);
+  --radius-s: 8px;
+  --radius-m: 18px;
+
+  color: var(--rc-text);
+  font-family: var(--rc-font);
+}
+
+body.theme-light .robchat {
+  --rc-bg: #ffffff;
+  --rc-surface: #f9f9f9;
+  --rc-bubble: #f1f1f1;
+  --rc-border: rgba(0, 0, 0, 0.1);
+  --rc-border-strong: rgba(0, 0, 0, 0.2);
+  --rc-hover: rgba(0, 0, 0, 0.05);
+  --rc-text: #0d0d0d;
+  --rc-muted: #5d5d5d;
+  --rc-faint: #8f8f8f;
+  --rc-link: #2563eb;
+  --rc-inline-code-bg: rgba(0, 0, 0, 0.06);
+  --rc-code-bg: #f9f9f9;
+  --rc-code-head: #ececec;
+  --rc-code-text: #1f2328;
+  --rc-th-bg: rgba(0, 0, 0, 0.035);
+  --rc-btn: #0d0d0d;
+  --rc-btn-text: #ffffff;
+}
+
+.robchat-host {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.robterm-root:not(.robterm-is-chat) .robchat-host {
+  display: none;
+}
+
+.robchat {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  background-color: var(--background-primary);
+}
+
+.robchat-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  padding: 4px 8px;
+  border-bottom: 1px solid var(--background-modifier-border);
+  font-size: var(--font-ui-smaller, 12px);
+}
+
+.robchat-title-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 60px;
+  height: 24px;
+  padding: 0 6px;
+  border: none;
+  box-shadow: none;
+  background-color: transparent;
+  color: var(--text-normal);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.robchat-title-btn:hover {
+  background-color: var(--background-modifier-hover);
+}
+
+.robchat-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.robchat-title-icon,
+.robchat-title-caret {
+  display: flex;
+  flex: 0 0 auto;
+  color: var(--text-accent);
+}
+
+.robchat-title-caret {
+  color: var(--text-faint);
+}
+
+.robchat-title-icon .svg-icon,
+.robchat-title-caret .svg-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.robchat-chip {
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 10px;
+  box-shadow: none;
+  background-color: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  white-space: nowrap;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.robchat-chip:hover {
+  color: var(--text-normal);
+  border-color: var(--background-modifier-border-hover);
+}
+
+.robchat-chip-warn {
+  border-color: var(--color-orange, #e0a030);
+  color: var(--color-orange, #e0a030);
+}
+
+.robchat-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.robchat-msgs {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  max-width: 900px;
+  margin: 0 auto;
+  padding: 14px 16px 20px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+/* empty state */
+
+.robchat-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8vh;
+  color: var(--text-muted);
+  text-align: center;
+}
+
+.robchat-empty-icon .svg-icon {
+  width: 32px;
+  height: 32px;
+  color: var(--text-accent);
+}
+
+.robchat-empty-title {
+  color: var(--text-normal);
+  font-size: 1.3em;
+  font-weight: 600;
+}
+
+.robchat-empty-sub {
+  font-family: var(--font-monospace);
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.robchat-empty-tips {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 14px;
+  color: var(--text-faint);
+  font-size: 12px;
+}
+
+/* messages */
+
+.robchat-msg {
+  position: relative;
+}
+
+.robchat-user {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.robchat-bubble {
+  max-width: 85%;
+  padding: 9px 16px;
+  border-radius: 20px;
+  background-color: var(--rc-bubble);
+  color: var(--rc-text);
+  font-size: 15px;
+  line-height: 1.6;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.robchat-msg-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.robchat-msg-icon {
+  display: flex;
+  color: var(--text-accent);
+}
+
+.robchat-msg-icon .svg-icon {
+  width: 14px;
+  height: 14px;
+}
+
+.robchat-parts {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+/* ---- rendered Markdown: one fixed chat-app style ---- */
+
+.robchat-md {
+  color: var(--rc-text);
+  font-family: var(--rc-font);
+  font-size: 15px;
+  line-height: 1.7;
+  overflow-wrap: anywhere;
+}
+
+.robchat-tool-body.robchat-md {
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.robchat-md > :first-child {
+  margin-top: 0;
+}
+
+.robchat-md > :last-child {
+  margin-bottom: 0;
+}
+
+.robchat-md p {
+  margin: 0 0 0.9em;
+}
+
+.robchat-md h1,
+.robchat-md h2,
+.robchat-md h3,
+.robchat-md h4,
+.robchat-md h5,
+.robchat-md h6 {
+  margin: 1.4em 0 0.5em;
+  color: var(--rc-text);
+  font-family: var(--rc-font);
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: normal;
+  text-transform: none;
+  border: none;
+  background: none;
+}
+
+.robchat-md h1 { font-size: 1.5em; }
+.robchat-md h2 { font-size: 1.3em; }
+.robchat-md h3 { font-size: 1.13em; }
+.robchat-md h4,
+.robchat-md h5,
+.robchat-md h6 { font-size: 1em; }
+
+.robchat-md strong,
+.robchat-md b {
+  color: var(--rc-text);
+  font-weight: 600;
+}
+
+.robchat-md em {
+  color: inherit;
+}
+
+.robchat-md a {
+  color: var(--rc-link);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.robchat-md a:hover {
+  text-decoration: underline;
+}
+
+/* lists */
+
+.robchat-md ul,
+.robchat-md ol {
+  margin: 0 0 0.9em;
+  padding-left: 1.6em;
+}
+
+.robchat-md ul { list-style: disc; }
+.robchat-md ul ul { list-style: circle; }
+.robchat-md ul ul ul { list-style: square; }
+.robchat-md ol { list-style: decimal; }
+
+.robchat-md li {
+  margin: 0.3em 0;
+  padding-left: 0.2em;
+}
+
+.robchat-md li::marker {
+  color: var(--rc-muted);
+}
+
+.robchat-md li > ul,
+.robchat-md li > ol {
+  margin: 0.3em 0 0;
+}
+
+.robchat-md li > p {
+  margin: 0 0 0.4em;
+}
+
+.robchat-md li:has(> input[type='checkbox']),
+.robchat-md li:has(> p > input[type='checkbox']) {
+  list-style: none;
+  margin-left: -1.3em;
+}
+
+.robchat-md input[type='checkbox'] {
+  -webkit-appearance: auto;
+  appearance: auto;
+  width: 14px;
+  height: 14px;
+  margin: 0 0.5em 0 0;
+  vertical-align: -2px;
+  accent-color: var(--rc-btn);
+  border: none;
+  background: none;
+  cursor: default;
+}
+
+.robchat-md input[type='checkbox']::after,
+.robchat-md input[type='checkbox']::before {
+  display: none;
+}
+
+/* inline code */
+
+.robchat-md code {
+  padding: 0.15em 0.4em;
+  border: none;
+  border-radius: 5px;
+  background-color: var(--rc-inline-code-bg);
+  color: var(--rc-text);
+  font-family: var(--rc-mono);
+  font-size: 0.86em;
+  font-weight: 400;
+}
+
+/* code blocks: header with language and copy, then the code */
+
+.robchat-md .robchat-code {
+  margin: 0 0 1em;
+  border: 1px solid var(--rc-border);
+  border-radius: 10px;
+  overflow: hidden;
+  background-color: var(--rc-code-bg);
+}
+
+.robchat-md .robchat-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 34px;
+  padding: 0 6px 0 14px;
+  background-color: var(--rc-code-head);
+  color: var(--rc-muted);
+  font-family: var(--rc-font);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.robchat-md .robchat-code-lang {
+  text-transform: lowercase;
+}
+
+.robchat-md .robchat-copy-code {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 6px;
+  box-shadow: none;
+  background: transparent;
+  color: var(--rc-muted);
+  font-family: var(--rc-font);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.robchat-md .robchat-copy-code:hover {
+  background-color: var(--rc-hover);
+  color: var(--rc-text);
+}
+
+.robchat-md .robchat-copy-icon {
+  display: flex;
+}
+
+.robchat-md .robchat-copy-icon .svg-icon {
+  width: 13px;
+  height: 13px;
+}
+
+.robchat-md .robchat-code pre {
+  margin: 0;
+  padding: 14px 16px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.robchat-md .robchat-code pre code {
+  display: block;
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--rc-code-text);
+  font-family: var(--rc-mono);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.6;
+  white-space: pre;
+  overflow-wrap: normal;
+  tab-size: 4;
+}
+
+.robchat-tool-body .robchat-code {
+  margin: 6px 0;
+}
+
+/* syntax colours (Prism tokens), dark */
+
+.robchat .robchat-code .token.comment,
+.robchat .robchat-code .token.prolog,
+.robchat .robchat-code .token.doctype,
+.robchat .robchat-code .token.cdata { color: #7f848e; font-style: italic; }
+.robchat .robchat-code .token.keyword,
+.robchat .robchat-code .token.atrule,
+.robchat .robchat-code .token.important,
+.robchat .robchat-code .token.selector { color: #c678dd; }
+.robchat .robchat-code .token.string,
+.robchat .robchat-code .token.char,
+.robchat .robchat-code .token.attr-value,
+.robchat .robchat-code .token.template-string { color: #98c379; }
+.robchat .robchat-code .token.number,
+.robchat .robchat-code .token.boolean,
+.robchat .robchat-code .token.constant,
+.robchat .robchat-code .token.attr-name { color: #d19a66; }
+.robchat .robchat-code .token.function,
+.robchat .robchat-code .token.function-name { color: #61afef; }
+.robchat .robchat-code .token.class-name,
+.robchat .robchat-code .token.builtin,
+.robchat .robchat-code .token.namespace { color: #e5c07b; }
+.robchat .robchat-code .token.operator,
+.robchat .robchat-code .token.regex,
+.robchat .robchat-code .token.url,
+.robchat .robchat-code .token.entity { color: #56b6c2; }
+.robchat .robchat-code .token.variable,
+.robchat .robchat-code .token.property,
+.robchat .robchat-code .token.tag,
+.robchat .robchat-code .token.symbol { color: #e06c75; }
+.robchat .robchat-code .token.punctuation { color: #abb2bf; }
+.robchat .robchat-code .token.inserted { color: #98c379; }
+.robchat .robchat-code .token.deleted { color: #e06c75; }
+.robchat .robchat-code .token.bold { font-weight: 600; }
+.robchat .robchat-code .token.italic { font-style: italic; }
+
+/* syntax colours, light */
+
+body.theme-light .robchat .robchat-code .token.comment,
+body.theme-light .robchat .robchat-code .token.prolog,
+body.theme-light .robchat .robchat-code .token.doctype,
+body.theme-light .robchat .robchat-code .token.cdata { color: #6a737d; }
+body.theme-light .robchat .robchat-code .token.keyword,
+body.theme-light .robchat .robchat-code .token.atrule,
+body.theme-light .robchat .robchat-code .token.important,
+body.theme-light .robchat .robchat-code .token.selector,
+body.theme-light .robchat .robchat-code .token.operator { color: #cf222e; }
+body.theme-light .robchat .robchat-code .token.string,
+body.theme-light .robchat .robchat-code .token.char,
+body.theme-light .robchat .robchat-code .token.attr-value,
+body.theme-light .robchat .robchat-code .token.template-string,
+body.theme-light .robchat .robchat-code .token.regex { color: #0a3069; }
+body.theme-light .robchat .robchat-code .token.number,
+body.theme-light .robchat .robchat-code .token.boolean,
+body.theme-light .robchat .robchat-code .token.constant,
+body.theme-light .robchat .robchat-code .token.property,
+body.theme-light .robchat .robchat-code .token.url { color: #0550ae; }
+body.theme-light .robchat .robchat-code .token.function,
+body.theme-light .robchat .robchat-code .token.function-name,
+body.theme-light .robchat .robchat-code .token.class-name,
+body.theme-light .robchat .robchat-code .token.attr-name { color: #8250df; }
+body.theme-light .robchat .robchat-code .token.builtin,
+body.theme-light .robchat .robchat-code .token.namespace,
+body.theme-light .robchat .robchat-code .token.variable,
+body.theme-light .robchat .robchat-code .token.symbol { color: #953800; }
+body.theme-light .robchat .robchat-code .token.tag,
+body.theme-light .robchat .robchat-code .token.inserted { color: #116329; }
+body.theme-light .robchat .robchat-code .token.entity,
+body.theme-light .robchat .robchat-code .token.punctuation { color: #24292f; }
+body.theme-light .robchat .robchat-code .token.deleted { color: #82071e; }
+
+/* tables */
+
+.robchat-md .robchat-table-wrap {
+  max-width: 100%;
+  margin: 0 0 1em;
+  overflow-x: auto;
+  border: 1px solid var(--rc-border);
+  border-radius: 10px;
+}
+
+.robchat-md table {
+  width: 100%;
+  margin: 0;
+  border: none;
+  border-collapse: collapse;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.robchat-md th,
+.robchat-md td {
+  padding: 8px 12px;
+  border: none;
+  border-bottom: 1px solid var(--rc-border);
+  background: transparent;
+  color: var(--rc-text);
+  text-align: left;
+  vertical-align: top;
+}
+
+.robchat-md th {
+  background-color: var(--rc-th-bg);
+  font-weight: 600;
+}
+
+.robchat-md tr:last-child td {
+  border-bottom: none;
+}
+
+.robchat-md th[align='center'],
+.robchat-md td[align='center'] { text-align: center; }
+.robchat-md th[align='right'],
+.robchat-md td[align='right'] { text-align: right; }
+
+/* quotes, rules, images, math */
+
+.robchat-md blockquote {
+  margin: 0 0 0.9em;
+  padding: 0 0 0 1em;
+  border: none;
+  border-left: 3px solid var(--rc-border-strong);
+  background: none;
+  color: var(--rc-muted);
+}
+
+.robchat-md hr {
+  height: 0;
+  margin: 1.5em 0;
+  border: none;
+  border-top: 1px solid var(--rc-border);
+}
+
+.robchat-md img {
+  max-width: 100%;
+  border-radius: 8px;
+}
+
+.robchat-md .robchat-math-block {
+  display: block;
+  margin: 0 0 1em;
+  overflow-x: auto;
+  overflow-y: hidden;
+  text-align: center;
+}
+
+.robchat-md mjx-container {
+  color: var(--rc-text);
+}
+
+/* tool calls */
+
+.robchat-tool,
+.robchat-thinking {
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-s, 4px);
+  background-color: var(--background-secondary);
+  font-size: 12px;
+}
+
+.robchat-tool > summary,
+.robchat-thinking > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  color: var(--text-muted);
+  cursor: pointer;
+  list-style: none;
+}
+
+.robchat-tool > summary::-webkit-details-marker,
+.robchat-thinking > summary::-webkit-details-marker {
+  display: none;
+}
+
+.robchat-tool > summary::after,
+.robchat-thinking > summary::after {
+  content: '\203A';
+  margin-left: auto;
+  color: var(--text-faint);
+  transition: transform 0.12s ease;
+}
+
+.robchat-tool[open] > summary::after,
+.robchat-thinking[open] > summary::after {
+  transform: rotate(90deg);
+}
+
+.robchat-tool-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background-color: var(--color-green, #23d18b);
+}
+
+.robchat-tool-dot.is-running {
+  background-color: var(--color-yellow, #d7ba7d);
+  animation: robchat-pulse 1s ease-in-out infinite;
+}
+
+.robchat-tool-dot.is-error {
+  background-color: var(--color-red, #f14c4c);
+}
+
+.robchat-tool-name {
+  flex: 0 0 auto;
+  color: var(--text-normal);
+  font-weight: 600;
+}
+
+.robchat-tool-arg {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-monospace);
+  font-size: 11px;
+}
+
+.robchat-tool-body,
+.robchat-thinking-body {
+  max-height: 420px;
+  overflow: auto;
+  padding: 4px 10px 8px;
+  border-top: 1px solid var(--background-modifier-border);
+}
+
+.robchat-thinking-body {
+  color: var(--text-muted);
+  white-space: pre-wrap;
+  font-style: italic;
+}
+
+.robchat-tool-body pre {
+  margin: 4px 0;
+}
+
+.robchat-error {
+  display: flex;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid rgba(var(--color-red-rgb, 241, 76, 76), 0.4);
+  border-radius: var(--radius-s, 4px);
+  background-color: rgba(var(--color-red-rgb, 241, 76, 76), 0.08);
+  color: var(--text-normal);
+  font-size: 12px;
+}
+
+.robchat-error-icon {
+  display: flex;
+  color: var(--color-red, #f14c4c);
+}
+
+.robchat-error-icon .svg-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.robchat-error-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: var(--font-monospace);
+}
+
+.robchat-note {
+  padding: 6px 10px;
+  border-left: 3px solid var(--interactive-accent);
+  border-radius: 0 var(--radius-s, 4px) var(--radius-s, 4px) 0;
+  background-color: var(--background-secondary);
+  font-size: 0.92em;
+}
+
+/* working indicator + footer */
+
+.robchat-working {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.robchat-spinner {
+  width: 12px;
+  height: 12px;
+  border: 2px solid var(--background-modifier-border);
+  border-top-color: var(--interactive-accent);
+  border-radius: 50%;
+  animation: robchat-spin 0.8s linear infinite;
+}
+
+.robchat-msg-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 20px;
+  margin-top: 4px;
+  color: var(--text-faint);
+  font-size: 11px;
+}
+
+.robchat-msg-copy {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  box-shadow: none;
+  background-color: transparent;
+  color: var(--text-faint);
+  cursor: pointer;
+  opacity: 0;
+  transition: opacity 0.1s;
+}
+
+.robchat-msg:hover .robchat-msg-copy {
+  opacity: 1;
+}
+
+.robchat-msg-copy:hover {
+  color: var(--text-normal);
+  background-color: var(--background-modifier-hover);
+}
+
+.robchat-msg-copy .svg-icon {
+  width: 13px;
+  height: 13px;
+}
+
+.robchat-user .robchat-msg-copy {
+  align-self: flex-end;
+  order: -1;
+  margin-right: 4px;
+}
+
+/* composer: a terminal-style prompt line */
+
+.robchat-composer {
+  flex: 0 0 auto;
+  padding: 8px 10px 6px;
+  border-top: 1px solid var(--background-modifier-border);
+  background-color: var(--background-secondary);
+}
+
+.robchat-input-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 4px 4px 4px 10px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: var(--radius-m, 8px);
+  background-color: var(--background-primary);
+}
+
+.robchat-input-row:focus-within {
+  border-color: var(--background-modifier-border-hover);
+  box-shadow: none;
+}
+
+.robchat-prompt {
+  align-self: flex-start;
+  padding-top: 5px;
+  color: var(--text-accent);
+  font-family: var(--font-monospace);
+  font-weight: 700;
+}
+
+.robchat-input {
+  flex: 1 1 auto;
+  min-height: 28px;
+  max-height: 220px;
+  padding: 4px 2px;
+  border: none !important;
+  box-shadow: none !important;
+  background: transparent !important;
+  color: var(--text-normal);
+  font-family: var(--font-monospace);
+  font-size: 13px;
+  line-height: 1.45;
+  resize: none;
+  outline: none;
+}
+
+.robchat-icon-btn {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  box-shadow: none;
+  background-color: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.robchat-icon-btn:hover {
+  background-color: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+
+.robchat-icon-btn .svg-icon {
+  width: 16px;
+  height: 16px;
+}
+
+.robchat-send {
+  background-color: var(--interactive-accent);
+  color: var(--text-on-accent);
+}
+
+.robchat-send:hover {
+  background-color: var(--interactive-accent-hover);
+  color: var(--text-on-accent);
+}
+
+.robchat-send.is-running {
+  background-color: var(--text-normal);
+  color: var(--background-primary);
+}
+
+.robchat-mic.is-recording {
+  --robchat-level: 0;
+  background-color: var(--color-red, #f14c4c);
+  color: #fff;
+  box-shadow: 0 0 0 calc(2px + var(--robchat-level) * 8px) rgba(var(--color-red-rgb, 241, 76, 76), 0.3);
+  transition: box-shadow 0.08s linear;
+}
+
+.robchat-mic.is-busy .svg-icon {
+  animation: robchat-spin 1s linear infinite;
+}
+
+.robchat-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 4px 0;
+  color: var(--text-faint);
+  font-size: 10.5px;
+}
+
+.robchat-foot-left {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-monospace);
+}
+
+.robchat-foot-hint {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+@keyframes robchat-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes robchat-pulse {
+  50% { opacity: 0.35; }
 }
 
 /* ---------------- settings tab ---------------- */

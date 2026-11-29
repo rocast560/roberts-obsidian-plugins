@@ -6,6 +6,53 @@ xterm.js — so PSReadLine, psmux, Claude Code, vim and `git rebase -i` all just
 Splits beneath the current note, opens from any right-clicked folder, and can run
 elevated **in a pane**.
 
+Each pane also has **Claude** and **Codex** chat views (v2.2.0): the same agents,
+with answers rendered as Markdown in a fixed chat-app style (v2.3.0).
+
+---
+
+## Chat views: Claude and Codex (v2.2.0)
+
+The toolbar has a **Terminal | Claude | Codex** switch. `Ctrl+Shift+M` flips between
+the plain terminal and the last chat.
+
+- **Rendered output.** Since v2.3.0 answers look like ChatGPT or Claude, whatever
+  the vault theme is. They are rendered with `marked` (vendored in
+  `vendor/marked.umd.js`), not with Obsidian's Markdown renderer, so the vault theme
+  and plugins such as Code Styler no longer restyle them. Only light/dark follows
+  Obsidian. Code blocks have a header with the language and a Copy button, and use
+  Obsidian's Prism for highlighting. Math (`$…$`, `$$…$$`, `\(…\)`, `\[…\]`) uses
+  Obsidian's MathJax, and `[[wikilinks]]` open the note. Raw HTML in an answer shows
+  as text. Tool calls show as collapsible cards: Bash and Shell commands with their
+  output, edits as diffs, and todo lists as checklists.
+- **Real CLIs.** Each turn runs `claude -p --output-format stream-json` or
+  `codex exec --json`, with the prompt sent on stdin. The next turn resumes the same
+  session (`--resume <id>` / `exec resume <id>`). Your hooks, MCP servers, CLAUDE.md
+  and `config.toml` all apply.
+- **Separate chats.** Claude and Codex each keep their own conversation, and both
+  stay alive when you switch views. Use the title menu for history, copy as Markdown,
+  or delete. Chats are saved as JSON under `chats/` in the plugin folder.
+- **Per-chat chips.** The chips set the model and the permission mode (Claude:
+  auto, accept edits, plan, manual, bypass) or the sandbox (Codex). Headless Claude
+  can't ask you for approval, so in *manual* a tool that needs approval is denied.
+  In *auto* a classifier decides.
+- **Terminal-style composer.** It has a `❯` prompt and Up/Down history. Enter sends,
+  Shift+Enter adds a newline, and Esc stops the turn (the whole process tree is
+  killed). `/help` lists the chat commands (`/new`, `/model`, `/perm`, `/cd`,
+  `/drawer`, …). Any other `/command` goes to the agent unchanged.
+- **The terminal stays underneath.** `!git status` runs the command in the pane's
+  real shell, which opens as a drawer under the chat. The ⊡ toolbar button shows or
+  hides that drawer.
+- **Voice.** The mic button records locally, then sends 16 kHz PCM to
+  `jarvis-voice\stt_server.py` (faster-whisper, `small.en` on the GPU). The
+  transcript lands in the box for you to check, or is sent straight away if you
+  turn on *Send after dictation*. The model loads on the first press (about 5 s),
+  and the first GPU transcription is slower while CUDA warms up.
+
+Commands: *Open Claude chat below current note*, *Open Codex chat below current
+note*, *Toggle plain terminal / chat view*. They also appear in the folder
+right-click menu.
+
 ---
 
 ## Install
