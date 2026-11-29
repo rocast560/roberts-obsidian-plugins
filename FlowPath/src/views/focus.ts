@@ -1,7 +1,7 @@
 // Focus view: one node at a time, with its options as big cards ("follow the playbook").
 import type { FlowHost, FlowRenderer } from "../host";
 import { childrenOf, parentsOf, pathTo } from "../model";
-import { bindNode, colorClass, doneMark, edgePill, firstLine, icon, Keys, noteButton, optionsLabel, prepareRoot, releaseRoot } from "./common";
+import { bindNode, colorClass, doneMark, edgePill, firstLine, icon, Keys, noteButton, noteTarget, optionsLabel, prepareRoot, releaseRoot } from "./common";
 
 export class FocusRenderer implements FlowRenderer {
   private el?: HTMLElement;
@@ -59,21 +59,21 @@ export class FocusRenderer implements FlowRenderer {
     const actions = card.createDiv({ cls: "fp-focus-actions" });
     if (cur.note) {
       const b = actions.createEl("button", { cls: "fp-btn fp-btn-primary" });
-      icon(b, "file-text");
-      b.createSpan({ text: noteName ?? "Open note" });
-      b.addEventListener("click", (e) => host.openNote(cur.id, e.ctrlKey || e.metaKey));
+      icon(b, host.hasNotePanel ? "panel-right" : "file-text");
+      b.createSpan({ text: host.hasNotePanel ? "Show note" : noteName ?? "Open note" });
+      b.addEventListener("click", (e) => host.openNote(cur.id, noteTarget(e)));
     } else {
       const b = actions.createEl("button", { cls: "fp-btn fp-btn-quiet" });
       icon(b, "link");
       b.createSpan({ text: "Link a note" });
-      b.addEventListener("click", () => host.openNote(cur.id, false));
+      b.addEventListener("click", () => host.openNote(cur.id, "auto"));
     }
     if (cur.desc && cur.desc.trim()) {
       const d = card.createDiv({ cls: "fp-focus-desc markdown-rendered" });
       void host.renderMarkdown(cur.desc, d);
     }
 
-    if (cur.note && !host.compact) {
+    if (cur.note && !host.compact && !host.notePanelOpen) {
       const panel = card.createDiv({ cls: "fp-excerpt is-loading" });
       void host.noteExcerpt(cur.id, 1200).then(async (md) => {
         if (token !== this.token || !panel.isConnected) return;
@@ -86,9 +86,9 @@ export class FocusRenderer implements FlowRenderer {
         await host.renderMarkdown(md, body);
         if (token !== this.token || !panel.isConnected) return;
         const more = panel.createEl("button", { cls: "fp-excerpt-more" });
-        more.createSpan({ text: "Open note" });
+        more.createSpan({ text: host.hasNotePanel ? "Show note" : "Open note" });
         icon(more, "arrow-right");
-        more.addEventListener("click", (e) => host.openNote(cur.id, e.ctrlKey || e.metaKey));
+        more.addEventListener("click", (e) => host.openNote(cur.id, noteTarget(e)));
       });
     }
 

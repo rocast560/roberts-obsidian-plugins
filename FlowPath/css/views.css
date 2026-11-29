@@ -68,7 +68,10 @@
 .fp-map-edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
 .fp-edge { fill: none; stroke: var(--text-faint); stroke-width: 1.5; opacity: 0.7; }
 .fp-edge-cross { stroke-dasharray: 5 5; opacity: 0.4; }
-.fp-edge-hl { stroke: var(--interactive-accent); opacity: 1; stroke-width: 2; stroke-dasharray: none; }
+.fp-map-world:not(.fp-lay-flow) .fp-edge:not(.fp-edge-cross) { opacity: 0.55; }
+.fp-edge.fp-edge-next { stroke: var(--interactive-accent); opacity: 0.6; stroke-width: 1.75; }
+.fp-edge.fp-edge-hl { stroke: var(--interactive-accent); opacity: 1; stroke-width: 2; stroke-dasharray: none; }
+.fp-ring { fill: none; stroke: var(--background-modifier-border); stroke-width: 1; stroke-dasharray: 2 6; }
 .fp-arrowhead { fill: var(--text-faint); opacity: 0.8; }
 .fp-arrowhead-hl { fill: var(--interactive-accent); opacity: 1; }
 .fp-edge-label {
@@ -78,24 +81,33 @@
   border: 1px solid var(--background-modifier-border);
 }
 .fp-edge-label-hl { color: var(--interactive-accent); border-color: var(--interactive-accent); }
+/* labels sit above the cards (some layouts tuck them against a card edge) */
+.fp-map-world .fp-edge-label { z-index: 3; }
+.fp-edge-label-start { transform: translate(0, -50%); }
 
 .fp-node {
   position: absolute; display: flex; flex-direction: column; justify-content: center; gap: 4px;
   padding: 8px 12px 8px 14px; cursor: pointer;
   background: var(--background-secondary); border: 1px solid var(--background-modifier-border);
   border-radius: var(--radius-m); box-shadow: var(--shadow-s);
-  transition: border-color 140ms, background 140ms, box-shadow 140ms, transform 140ms;
+  transition: border-color 120ms, background 120ms, box-shadow 120ms, transform 120ms;
 }
 .fp-node::before {
   content: ""; position: absolute; left: 0; top: 8px; bottom: 8px; width: 3px; border-radius: 0 3px 3px 0;
   background: var(--fp-c, transparent);
 }
-.fp-node:hover { border-color: var(--background-modifier-border-hover); background: var(--background-secondary-alt, var(--background-secondary)); }
+.fp-node:hover {
+  border-color: var(--background-modifier-border-hover); background: var(--background-secondary-alt, var(--background-secondary));
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.14); transform: translateY(-1px);
+}
+.fp-node.fp-next { border-color: color-mix(in srgb, var(--interactive-accent) 45%, var(--background-modifier-border)); }
+.fp-node.fp-node-root { background: color-mix(in srgb, var(--interactive-accent) 5%, var(--background-secondary)); }
+.fp-node.fp-node-root .fp-node-title { font-weight: 700; }
 .fp-node.fp-onpath { background: color-mix(in srgb, var(--interactive-accent) 9%, var(--background-secondary)); border-color: color-mix(in srgb, var(--interactive-accent) 40%, var(--background-modifier-border)); }
 .fp-node.fp-current {
   border-color: var(--interactive-accent);
   background: color-mix(in srgb, var(--interactive-accent) 14%, var(--background-secondary));
-  box-shadow: 0 0 0 1px var(--interactive-accent), 0 0 18px color-mix(in srgb, var(--interactive-accent) 35%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--interactive-accent) 22%, transparent);
 }
 .fp-node-title {
   font-size: 13px; font-weight: 600; line-height: 1.25; color: var(--text-normal);
@@ -116,8 +128,30 @@
 .fp-node-toggle.is-collapsed { border-color: var(--interactive-accent); color: var(--interactive-accent); }
 .fp-node-toggle.is-collapsed:hover { color: var(--text-on-accent); }
 .fp-node-toggle svg { width: 12px; height: 12px; }
-.fp-toggle-tb { left: 50%; bottom: -10px; transform: translateX(-50%); }
-.fp-toggle-lr { right: -10px; top: 50%; transform: translateY(-50%); }
+.fp-toggle-bottom { left: 50%; bottom: -10px; transform: translateX(-50%); }
+.fp-toggle-right { right: -10px; top: 50%; transform: translateY(-50%); }
+.fp-toggle-left { left: -10px; top: 50%; transform: translateY(-50%); }
+
+/* density */
+.fp-dens-md .fp-node { gap: 2px; padding: 6px 10px 6px 12px; }
+.fp-dens-md .fp-node-title { font-size: 12.5px; }
+.fp-dens-md .fp-node-meta { font-size: 10px; min-height: 12px; }
+.fp-dens-sm .fp-node { flex-direction: row; align-items: center; justify-content: flex-start; gap: 6px; padding: 0 10px; border-radius: 9px; }
+.fp-dens-sm .fp-node::before { top: 5px; bottom: 5px; }
+.fp-dens-sm .fp-node-title { display: block; flex: 0 1 auto; min-width: 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fp-dens-sm .fp-node-meta { margin-left: auto; flex: none; min-height: 0; font-size: 10px; }
+/* keep text clear of a collapse button sitting on the card's side */
+.fp-node:has(> .fp-toggle-left) { padding-left: 18px; }
+.fp-node:has(> .fp-toggle-right) { padding-right: 18px; }
+
+/* layout switch */
+@keyframes fp-morph-fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes fp-morph-settle { from { opacity: 0; translate: 0 4px; } to { opacity: 1; translate: 0 0; } }
+.fp-map-world.fp-morph .fp-node { animation: fp-morph-settle 260ms ease-out both; }
+.fp-map-world.fp-morph .fp-map-edges, .fp-map-world.fp-morph .fp-edge-label { animation: fp-morph-fade 260ms ease-out both; }
+@media (prefers-reduced-motion: reduce) {
+  .fp-map-world.fp-morph .fp-node, .fp-map-world.fp-morph .fp-map-edges, .fp-map-world.fp-morph .fp-edge-label { animation: none; }
+}
 
 .fp-controls {
   position: absolute; right: 12px; bottom: 12px; display: flex; align-items: center; gap: 2px; padding: 3px;

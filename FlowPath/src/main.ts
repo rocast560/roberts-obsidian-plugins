@@ -5,7 +5,8 @@ import { registerEmbed } from "./embed";
 import { DEFAULT_SETTINGS, FlowPathSettingTab, type FlowPathData, type FlowPathSettings, type SavedMapState } from "./settings";
 import type { MapState } from "./host";
 import type { ViewMode } from "./types";
-import { VIEW_MODES } from "./types";
+import { MAP_LAYOUTS, VIEW_MODES } from "./types";
+import { FLOWPATH_ICON, registerIcons } from "./icons";
 import { isNodeUri, nodeUriAt, parseNodeUri } from "./links";
 import { resolveNode } from "./model";
 import { buildFromBetterNote, embedFlow, fromListFlow, insertNodeLinkFlow, newChartFlow, openChartFlow } from "./actions";
@@ -27,6 +28,7 @@ export default class FlowPathPlugin extends Plugin {
   private saveSoon = debounce(() => void this.saveAll(), 1000, true);
 
   async onload(): Promise<void> {
+    registerIcons();
     await this.loadAll();
     this.store = new ChartStore(this.app);
     this.store.attach((ref) => this.registerEvent(ref));
@@ -49,7 +51,7 @@ export default class FlowPathPlugin extends Plugin {
       }
     }));
 
-    this.addRibbonIcon("git-fork", "Open flow chart", () => void openChartFlow(this));
+    this.addRibbonIcon(FLOWPATH_ICON, "Open flow chart", () => void openChartFlow(this));
 
     this.addCommand({ id: "new-chart", name: "New flow chart…", callback: () => void newChartFlow(this) });
     this.addCommand({
@@ -73,7 +75,7 @@ export default class FlowPathPlugin extends Plugin {
         const charts = file.children.filter((c): c is TFile => c instanceof TFile && c.extension === "flowpath");
         for (const c of charts) {
           const what = charts.length > 1 ? `"${c.basename}"` : "flow chart";
-          menu.addItem((i) => i.setTitle(`Open ${what} in new tab`).setIcon("git-fork").onClick(() => void this.openNode(c, undefined, { newTab: true })));
+          menu.addItem((i) => i.setTitle(`Open ${what} in new tab`).setIcon(FLOWPATH_ICON).onClick(() => void this.openNode(c, undefined, { newTab: true })));
         }
       }
     }));
@@ -87,7 +89,7 @@ export default class FlowPathPlugin extends Plugin {
         menu.addItem((i) => i.setTitle("Open flow node in new tab").setIcon("file-plus-2").onClick(() => void this.handleParams(p, { newTab: true })));
         menu.addItem((i) => i.setTitle("Open flow node in separate window").setIcon("external-link").onClick(() => void this.handleParams(p, { newWindow: true })));
       }
-      menu.addItem((i) => i.setTitle("Link to a flow node…").setIcon("git-fork").onClick(() => void insertNodeLinkFlow(this, editor)));
+      menu.addItem((i) => i.setTitle("Link to a flow node…").setIcon(FLOWPATH_ICON).onClick(() => void insertNodeLinkFlow(this, editor)));
     }));
   }
 
@@ -118,17 +120,31 @@ export default class FlowPathPlugin extends Plugin {
   }
 
   freshMapState(): MapState {
-    return { dir: this.settings.defaultDir, collapsed: new Set(), zoom: NaN, panX: 0, panY: 0 };
+    return { layout: this.settings.defaultLayout, dir: this.settings.defaultDir, collapsed: new Set(), zoom: NaN, panX: 0, panY: 0 };
   }
 
   getMapState(path: string): MapState {
     const s = this.mapStates[path];
     if (!s) return this.freshMapState();
-    return { dir: s.dir ?? this.settings.defaultDir, collapsed: new Set(s.collapsed ?? []), zoom: s.zoom == null ? NaN : s.zoom, panX: s.panX ?? 0, panY: s.panY ?? 0 };
+    const known = !!s.layout && (MAP_LAYOUTS as string[]).includes(s.layout);
+    return {
+      layout: known ? s.layout! : this.settings.defaultLayout,
+      // a state saved before layouts existed (or with an unknown one) was positioned for another arrangement: refit
+      dir: known ? s.dir ?? this.settings.defaultDir : this.settings.defaultDir,
+      collapsed: new Set(s.collapsed ?? []),
+      zoom: !known || s.zoom == null ? NaN : s.zoom,
+      panX: s.panX ?? 0,
+      panY: s.panY ?? 0,
+    };
   }
 
   setMapState(path: string, m: MapState): void {
-    this.mapStates[path] = { dir: m.dir, collapsed: [...m.collapsed], zoom: Number.isFinite(m.zoom) ? m.zoom : null, panX: m.panX, panY: m.panY };
+    this.mapStates[path] = { layout: m.layout, dir: m.dir, collapsed: [...m.collapsed], zoom: Number.isFinite(m.zoom) ? m.zoom : null, panX: m.panX, panY: m.panY };
+    this.saveSoon();
+  }
+
+  /** Saves settings soon (debounced); for UI state like the note panel width. */
+  saveSettingsSoon(): void {
     this.saveSoon();
   }
 

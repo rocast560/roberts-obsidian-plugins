@@ -1,7 +1,8 @@
 // Map view: the whole chart on a pan/zoom canvas.
 import type { FlowHost, FlowRenderer } from "../host";
 import { layoutChart, type Layout, type LayoutEdge, type LayoutNode } from "../layout";
-import { childrenOf, parentsOf, pathTo } from "../model";
+import { childrenOf } from "../model";
+import { layoutChoice, nextLayoutChoice, showLayoutMenu } from "../ui";
 import { bindNode, colorClass, doneMark, icon, Keys, noteButton, optionsLabel, pathInfo, prepareRoot, releaseRoot } from "./common";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -19,8 +20,9 @@ export class MapRenderer implements FlowRenderer {
   private layout?: Layout;
   private ro?: ResizeObserver;
   private pendingInit = false;
-  private animFrom?: { panX: number; panY: number; zoom: number; at: number };
   private animTimer?: number;
+  private morphTimer?: number;
+  private lastKey?: string;
   private keys = new Keys();
 
   render(el: HTMLElement, host: FlowHost): void {
@@ -29,18 +31,33 @@ export class MapRenderer implements FlowRenderer {
     this.host = host;
     prepareRoot(el, host, "map");
     const st = host.mapState;
-    const layout = layoutChart(host.chart, { dir: st.dir, collapsed: st.collapsed });
+    const layout = layoutChart(host.chart, { layout: st.layout, dir: st.dir, collapsed: st.collapsed });
     this.layout = layout;
     const uid = ++uidCounter;
 
     const viewport = el.createDiv({ cls: "fp-map" });
-    const world = viewport.createDiv({ cls: "fp-map-world" });
+    const world = viewport.createDiv({ cls: "fp-map-world fp-lay-" + layout.layout + " fp-dens-" + layout.density + " fp-dir-" + layout.dir });
     this.viewport = viewport;
     this.world = world;
+
+    const key = layout.layout + ":" + layout.dir;
+    if (this.morphTimer) {
+      window.clearTimeout(this.morphTimer);
+      this.morphTimer = undefined;
+    }
+    if (this.lastKey !== undefined && this.lastKey !== key) {
+      world.addClass("fp-morph");
+      this.morphTimer = window.setTimeout(() => {
+        world.removeClass("fp-morph");
+        this.morphTimer = undefined;
+      }, 300);
+    }
+    this.lastKey = key;
 
     const { set: pathSet, path } = pathInfo(host);
     const hlEdges = new Set<string>();
     for (let i = 1; i < path.length; i++) hlEdges.add(path[i - 1] + "\u0000" + path[i]);
+    const nextSet = new Set(childrenOf(host.chart, host.current).map((l) => l.node.id));
 
     // edges
     const svg = document.createElementNS(SVG_NS, "svg");
@@ -53,27 +70,38 @@ export class MapRenderer implements FlowRenderer {
     svg.appendChild(defs);
     world.appendChild(svg);
 
-    const labels: { e: LayoutEdge; x: number; y: number; hl: boolean }[] = [];
-    // draw plain edges first so highlighted ones sit on top
-    const ordered = [...layout.edges].sort((a, b) => Number(hlEdges.has(a.from + "\u0000" + a.to)) - Number(hlEdges.has(b.from + "\u0000" + b.to)));
+    for (const r of layout.rings ?? []) {
+      const c = document.createElementNS(SVG_NS, "circle");
+      c.setAttribute("cx", String(r.cx));
+      c.setAttribute("cy", String(r.cy));
+      c.setAttribute("r", String(r.r));
+      c.setAttribute("class", "fp-ring");
+      svg.appendChild(c);
+    }
+
+    const isHl = (e: LayoutEdge): boolean => hlEdges.has(e.from + "\u0000" + e.to);
+    const rank = (e: LayoutEdge): number => (isHl(e) ? 2 : e.from === host.current ? 1 : 0);
+    // plain edges first, then the current node's options, then the highlighted path on top
+    const ordered = [...layout.edges].sort((a, b) => rank(a) - rank(b));
+    const labels: { e: LayoutEdge; hl: boolean }[] = [];
     for (const e of ordered) {
-      const hl = hlEdges.has(e.from + "\u0000" + e.to);
-      const { d, mid } = this.edgePath(e, layout.dir);
+      const hl = isHl(e);
       const p = document.createElementNS(SVG_NS, "path");
-      p.setAttribute("d", d);
-      p.setAttribute("class", "fp-edge" + (e.tree ? "" : " fp-edge-cross") + (hl ? " fp-edge-hl" : ""));
-      p.setAttribute("marker-end", `url(#fp-arrow-${hl ? "h" : "n"}-${uid})`);
+      p.setAttribute("d", e.d);
+      p.setAttribute("class", "fp-edge" + (e.tree ? "" : " fp-edge-cross") + (hl ? " fp-edge-hl" : "") + (e.from === host.current ? " fp-edge-next" : ""));
+      if (e.arrow) p.setAttribute("marker-end", `url(#fp-arrow-${hl ? "h" : "n"}-${uid})`);
       svg.appendChild(p);
-      if (e.label) labels.push({ e, x: mid.x, y: mid.y, hl });
+      if (e.label) labels.push({ e, hl });
     }
     for (const l of labels) {
       const lab = world.createDiv({ cls: "fp-edge-label" + (l.hl ? " fp-edge-label-hl" : ""), text: l.e.label });
-      lab.style.left = l.x + "px";
-      lab.style.top = l.y + "px";
+      lab.style.left = l.e.mid.x + "px";
+      lab.style.top = l.e.mid.y + "px";
+      if (l.e.labelAlign === "start") lab.addClass("fp-edge-label-start");
     }
 
     // nodes
-    for (const ln of layout.nodes.values()) this.buildNode(world, host, ln, pathSet);
+    for (const ln of layout.nodes.values()) this.buildNode(world, host, ln, pathSet, nextSet, layout.density);
 
     this.buildControls(viewport, host);
     this.attachPanZoom(viewport, host);
@@ -97,18 +125,9 @@ export class MapRenderer implements FlowRenderer {
         });
         this.ro.observe(viewport);
       }
-    } else {
-      const af = this.animFrom;
-      if (af && Date.now() - af.at < 500) {
-        // a reveal() ran just before this render: replay the move from where it started
-        this.applyTransform(af.zoom, af.panX, af.panY);
-        void world.offsetWidth;
-        this.animateTo(st.zoom, st.panX, st.panY);
-      } else this.applyTransform(st.zoom, st.panX, st.panY);
-    }
+    } else this.applyTransform(st.zoom, st.panX, st.panY);
 
     this.keys.bind(el, host, {
-      onSelect: (id) => this.reveal(id),
       extra: (e, cur) => this.mapKey(e, cur),
     });
   }
@@ -120,14 +139,33 @@ export class MapRenderer implements FlowRenderer {
     if (!host || !vp || !ln || vp.clientWidth === 0) return;
     const st = host.mapState;
     if (Number.isNaN(st.zoom)) return;
-    this.animFrom = { panX: st.panX, panY: st.panY, zoom: st.zoom, at: Date.now() };
     const z = st.zoom;
-    const px = vp.clientWidth / 2 - (ln.x + ln.w / 2) * z;
-    const py = vp.clientHeight / 2 - (ln.y + ln.h / 2) * z;
-    st.panX = px;
-    st.panY = py;
-    host.saveMapState();
-    this.animateTo(z, px, py);
+    this.commit(z, vp.clientWidth / 2 - (ln.x + ln.w / 2) * z, vp.clientHeight / 2 - (ln.y + ln.h / 2) * z, true);
+  }
+
+  ensureVisible(id: string): void {
+    const host = this.host;
+    const vp = this.viewport;
+    const ln = this.layout?.nodes.get(id);
+    if (!host || !vp || !ln || vp.clientWidth === 0) return;
+    const st = host.mapState;
+    if (Number.isNaN(st.zoom)) return;
+    const z = st.zoom;
+    const M = 40;
+    const vw = vp.clientWidth;
+    const vh = vp.clientHeight;
+    const axis = (start: number, size: number, view: number, pan: number): number => {
+      const lo = start * z + pan;
+      const hi = lo + size * z;
+      if (size * z > view - 2 * M) return M - start * z;
+      if (lo < M) return pan + (M - lo);
+      if (hi > view - M) return pan + (view - M - hi);
+      return pan;
+    };
+    const px = axis(ln.x, ln.w, vw, st.panX);
+    const py = axis(ln.y, ln.h, vh, st.panY);
+    if (px === st.panX && py === st.panY) return;
+    this.commit(z, px, py, true);
   }
 
   fit(): void {
@@ -143,6 +181,7 @@ export class MapRenderer implements FlowRenderer {
     this.cleanupObservers();
     this.keys.unbind();
     if (this.animTimer) window.clearTimeout(this.animTimer);
+    if (this.morphTimer) window.clearTimeout(this.morphTimer);
     releaseRoot(this.el);
     this.el = undefined;
     this.host = undefined;
@@ -175,22 +214,7 @@ export class MapRenderer implements FlowRenderer {
     return m;
   }
 
-  private edgePath(e: LayoutEdge, dir: "TB" | "LR"): { d: string; mid: { x: number; y: number } } {
-    const tb = dir === "TB";
-    const along = tb ? e.y2 - e.y1 : e.x2 - e.x1;
-    const back = along < 20; // loop back / same level
-    const k = back ? 70 : Math.max(30, along * 0.5);
-    const c1 = tb ? { x: e.x1, y: e.y1 + k } : { x: e.x1 + k, y: e.y1 };
-    const c2 = tb ? { x: e.x2, y: e.y2 - k } : { x: e.x2 - k, y: e.y2 };
-    const d = `M${e.x1},${e.y1} C${c1.x},${c1.y} ${c2.x},${c2.y} ${e.x2},${e.y2}`;
-    const mid = {
-      x: (e.x1 + 3 * c1.x + 3 * c2.x + e.x2) / 8,
-      y: (e.y1 + 3 * c1.y + 3 * c2.y + e.y2) / 8,
-    };
-    return { d, mid };
-  }
-
-  private buildNode(world: HTMLElement, host: FlowHost, ln: LayoutNode, pathSet: Set<string>): void {
+  private buildNode(world: HTMLElement, host: FlowHost, ln: LayoutNode, pathSet: Set<string>, nextSet: Set<string>, density: string): void {
     const node = host.chart.nodes[ln.id];
     if (!node) return;
     const card = world.createDiv({ cls: "fp-node" });
@@ -199,26 +223,28 @@ export class MapRenderer implements FlowRenderer {
     if (cc) card.addClass(cc);
     if (ln.id === host.current) card.addClass("fp-current");
     else if (pathSet.has(ln.id)) card.addClass("fp-onpath");
+    if (ln.id === host.chart.root) card.addClass("fp-node-root");
+    if (nextSet.has(ln.id)) card.addClass("fp-next");
     if (node.done) card.addClass("fp-done");
     card.style.left = ln.x + "px";
     card.style.top = ln.y + "px";
     card.style.width = ln.w + "px";
     card.style.height = ln.h + "px";
 
-    card.createDiv({ cls: "fp-node-title", text: node.title });
+    const title = card.createDiv({ cls: "fp-node-title", text: node.title });
+    if (density === "sm") title.setAttr("aria-label", node.title);
     const meta = card.createDiv({ cls: "fp-node-meta" });
     if (node.done) doneMark(meta);
     if (node.note) noteButton(meta, host, node);
     if (ln.outDegree > 0) meta.createSpan({ cls: "fp-node-count", text: String(ln.outDegree) }).setAttr("aria-label", optionsLabel(ln.outDegree));
 
     if (ln.outDegree > 0) {
-      const tb = host.mapState.dir === "TB";
       const collapsed = ln.hiddenKids > 0 || host.mapState.collapsed.has(ln.id);
-      const t = card.createEl("button", { cls: "fp-node-toggle " + (tb ? "fp-toggle-tb" : "fp-toggle-lr") + (collapsed ? " is-collapsed" : "") });
+      const t = card.createEl("button", { cls: "fp-node-toggle fp-toggle-" + ln.toggle + (collapsed ? " is-collapsed" : "") });
       t.setAttr("aria-label", collapsed ? "Expand options" : "Collapse options");
       if (ln.hiddenKids > 0) t.setText("+" + ln.hiddenKids);
       else if (collapsed) icon(t, "plus");
-      else icon(t, tb ? "chevron-down" : "chevron-right");
+      else icon(t, ln.toggle === "bottom" ? "chevron-down" : ln.toggle === "right" ? "chevron-right" : "chevron-left");
       t.addEventListener("click", (ev) => {
         ev.stopPropagation();
         host.toggleCollapse(ln.id);
@@ -250,21 +276,21 @@ export class MapRenderer implements FlowRenderer {
     else this.zoomLabel = undefined;
     btn("plus", "Zoom in", () => this.zoomBy(1.25));
     btn("maximize", "Fit chart", () => this.fit());
-    if (host.compact) return;
-    bar.createSpan({ cls: "fp-ctl-sep" });
-    btn("crosshair", "Center on current", () => this.centerOn(host.current));
-    btn("", host.mapState.dir === "TB" ? "Switch to left-to-right" : "Switch to top-to-bottom", () => {
-      host.mapState.dir = host.mapState.dir === "TB" ? "LR" : "TB";
-      host.mapState.zoom = NaN;
-      host.saveMapState();
-      host.select(host.current);
-    }, host.mapState.dir);
-    btn("chevrons-down-up", "Expand all", () => {
-      if (host.mapState.collapsed.size === 0) return;
-      host.mapState.collapsed.clear();
-      host.saveMapState();
-      host.select(host.current);
-    }).addClass("fp-ctl-expand");
+    if (!host.compact) {
+      bar.createSpan({ cls: "fp-ctl-sep" });
+      btn("crosshair", "Center on current", () => this.centerOn(host.current));
+    } else {
+      const st = host.mapState;
+      const lb = btn(layoutChoice(st.layout, st.dir).icon, "Layout: " + layoutChoice(st.layout, st.dir).label, () => undefined);
+      lb.addEventListener("click", (evt) => showLayoutMenu(evt, st, (l, d) => host.setMapLayout(l, d), lb));
+    }
+    if (host.mapState.collapsed.size > 0) {
+      btn("chevrons-down-up", "Expand all", () => {
+        host.mapState.collapsed.clear();
+        host.saveMapState();
+        host.select(host.current);
+      }).addClass("fp-ctl-expand");
+    }
   }
 
   private attachPanZoom(vp: HTMLElement, host: FlowHost): void {
@@ -291,6 +317,10 @@ export class MapRenderer implements FlowRenderer {
     };
     vp.addEventListener("pointerup", end);
     vp.addEventListener("pointercancel", end);
+    vp.addEventListener("dblclick", (e) => {
+      if ((e.target as HTMLElement).closest(".fp-node, .fp-controls")) return;
+      this.fit();
+    });
 
     vp.addEventListener(
       "wheel",
@@ -309,12 +339,6 @@ export class MapRenderer implements FlowRenderer {
   private mapKey(e: KeyboardEvent, cur: string): boolean {
     const host = this.host;
     if (!host) return false;
-    const go = (id: string | undefined): boolean => {
-      if (!id) return true;
-      host.select(id);
-      this.reveal(id);
-      return true;
-    };
     switch (e.key) {
       case "f":
         this.fit();
@@ -329,20 +353,41 @@ export class MapRenderer implements FlowRenderer {
       case "-":
         this.zoomBy(1 / 1.25);
         return true;
+      case "l": {
+        const n = nextLayoutChoice(host.mapState.layout, host.mapState.dir);
+        host.setMapLayout(n.layout, n.dir);
+        return true;
+      }
     }
-    const tb = host.mapState.dir === "TB";
-    const kind = ({ ArrowUp: tb ? "parent" : "prev", ArrowDown: tb ? "child" : "next", ArrowLeft: tb ? "prev" : "parent", ArrowRight: tb ? "next" : "child" } as Record<string, string>)[e.key];
-    if (!kind) return false;
-    const chart = host.chart;
-    const parents = parentsOf(chart, cur);
-    const p = pathTo(chart, cur);
-    const parent = p.length > 1 ? p[p.length - 2] : parents[0]?.node.id;
-    if (kind === "parent") return go(parent);
-    if (kind === "child") return go(childrenOf(chart, cur)[0]?.node.id);
-    if (!parent) return true;
-    const sibs = childrenOf(chart, parent).map((l) => l.node.id);
-    const i = sibs.indexOf(cur);
-    return go(sibs[kind === "next" ? i + 1 : i - 1]);
+    const dirs: Record<string, [number, number]> = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] };
+    const u = dirs[e.key];
+    if (!u) return false;
+    const nodes = this.layout?.nodes;
+    const from = nodes?.get(cur);
+    if (!nodes || !from) return true;
+    const cx = from.x + from.w / 2;
+    const cy = from.y + from.h / 2;
+    const pick = (tan: number): string | undefined => {
+      let best: string | undefined;
+      let bestScore = Infinity;
+      for (const n of nodes.values()) {
+        if (n.id === cur) continue;
+        const dx = n.x + n.w / 2 - cx;
+        const dy = n.y + n.h / 2 - cy;
+        const along = dx * u[0] + dy * u[1];
+        const perp = Math.abs(dx * u[1] - dy * u[0]);
+        if (along <= 0 || perp > along * tan) continue;
+        const score = along + 2 * perp;
+        if (score < bestScore) {
+          bestScore = score;
+          best = n.id;
+        }
+      }
+      return best;
+    };
+    const target = pick(1.73) ?? pick(11.43);
+    if (target) host.select(target);
+    return true;
   }
 
   // ----- transform handling -----
@@ -417,17 +462,34 @@ export class MapRenderer implements FlowRenderer {
   private initialPosition(host: FlowHost, vw: number, vh: number): void {
     const lay = this.layout;
     if (!lay) return;
-    if (host.current === host.chart.root) {
+    const pad = vw < 420 || vh < 260 ? 16 : PAD;
+    const fitZ = Math.min(1, (vw - pad * 2) / Math.max(lay.width, 1), (vh - pad * 2) / Math.max(lay.height, 1));
+    if (fitZ >= 0.55) {
       const t = this.fitTransform(lay, vw, vh, 1);
       this.commit(t.zoom, t.panX, t.panY, false);
-    } else {
-      const ln = lay.nodes.get(host.current);
-      if (!ln) {
-        const t = this.fitTransform(lay, vw, vh, 1);
-        this.commit(t.zoom, t.panX, t.panY, false);
-        return;
-      }
-      this.commit(1, vw / 2 - (ln.x + ln.w / 2), vh / 2 - (ln.y + ln.h / 2), false);
+      return;
     }
+    const isRoot = host.current === host.chart.root;
+    const ln = lay.nodes.get(isRoot ? host.chart.root : host.current) ?? lay.nodes.get(host.chart.root);
+    if (!ln) {
+      const t = this.fitTransform(lay, vw, vh, 1);
+      this.commit(t.zoom, t.panX, t.panY, false);
+      return;
+    }
+    const z = 0.8;
+    const cx = ln.x + ln.w / 2;
+    const cy = ln.y + ln.h / 2;
+    let sx = vw / 2;
+    let sy = vh / 2;
+    if (isRoot) {
+      const tbLike = lay.layout === "tree" || lay.layout === "flow";
+      if (tbLike && lay.dir === "TB") sy = 48 + (ln.h * z) / 2;
+      else if (tbLike) sx = 48 + (ln.w * z) / 2;
+      else if (lay.layout === "indented") {
+        sx = 48 + (ln.w * z) / 2;
+        sy = 48 + (ln.h * z) / 2;
+      }
+    }
+    this.commit(z, sx - cx * z, sy - cy * z, false);
   }
 }

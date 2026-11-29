@@ -2,14 +2,14 @@
 import { Component, MarkdownRenderer, Menu, Notice, TFile, debounce, type App, type MenuItem } from "obsidian";
 import type FlowPathPlugin from "./main";
 import type { FlowHost, FlowRenderer, MapState } from "./host";
-import type { Chart, NodeColor, ViewMode } from "./types";
+import type { Chart, Direction, MapLayout, NodeColor, NoteTarget, ViewMode } from "./types";
 import { NODE_COLORS } from "./types";
 import { addChild, connect, deleteNode, disconnect, emptyChart, exclusiveSubtree, moveChild, parentsOf, pathTo, resolveNode, setEdgeLabel } from "./model";
 import { createRenderer } from "./views";
 import { noteBody, nodeMarkdownLink, embedBlock, truncateAtLine } from "./links";
 import { confirm, pick, promptText, promptTextArea } from "./modals";
 import { createNoteAndSave, createNotesForAll, resolveNoteFile } from "./betternotes";
-import { copyText } from "./ui";
+import { addLayoutItems, copyText } from "./ui";
 
 export interface ControllerOptions {
   compact: boolean;
@@ -19,6 +19,8 @@ export interface ControllerOptions {
   persist: boolean;
   /** Called after any change of chart, current node or mode (breadcrumb, header, view state). */
   onChange?: () => void;
+  /** The window's note side panel (embeds pass nothing). */
+  notePanel?: { open(id: string): void; readonly isOpen: boolean };
 }
 
 export class FlowController implements FlowHost {
@@ -68,11 +70,35 @@ export class FlowController implements FlowHost {
     e.stopPropagation();
     const menu = new Menu();
     this.plugin.addOpenItems(menu, this.file, { node: this.current, mode: this.mode, inPopout: this.inPopout });
+    if (this.mode === "map") {
+      menu.addSeparator();
+      menu.addItem((i) => i.setTitle("Fit chart").setIcon("maximize").onClick(() => this.fit()));
+      this.addLayoutSubmenu(menu, e);
+    }
     menu.addSeparator();
     menu.addItem((i) => i.setTitle("Copy link to current node").setIcon("copy").onClick(() => this.copyLink(this.current)));
     menu.addItem((i) => i.setTitle("Copy embed code block").setIcon("code").onClick(() => this.copyEmbed(this.current)));
     menu.showAtMouseEvent(e);
   }
+
+  /** Adds a "Layout" item with the layout choices as a submenu (flat popup where submenus are unavailable). */
+  addLayoutSubmenu(menu: Menu, evt: MouseEvent): void {
+    menu.addItem((i: MenuItem) => {
+      i.setTitle("Layout").setIcon("layout-dashboard");
+      const sub = (i as unknown as { setSubmenu?: () => Menu }).setSubmenu?.();
+      if (sub) addLayoutItems(sub, this.mapState, (l, d) => this.setMapLayout(l, d));
+      else {
+        i.onClick(() => {
+          const m2 = new Menu();
+          addLayoutItems(m2, this.mapState, (l, d) => this.setMapLayout(l, d));
+          m2.showAtMouseEvent(evt);
+        });
+      }
+    });
+  }
+
+  get hasNotePanel(): boolean { return !!this.opts.notePanel; }
+  get notePanelOpen(): boolean { return this.opts.notePanel?.isOpen ?? false; }
 
   get chartPath(): string {
     return this.file.path;
@@ -145,7 +171,7 @@ export class FlowController implements FlowHost {
 
   // ---- navigation ----
 
-  select(id: string, history = true): void {
+  select(id: string, history = true, how: "nearest" | "center" = "nearest"): void {
     if (!this.chart.nodes[id]) return;
     if (id !== this.current && history) {
       this.back.push(this.current);
@@ -154,7 +180,25 @@ export class FlowController implements FlowHost {
     }
     this.current = id;
     this.render();
-    this.renderer?.reveal?.(id);
+    const r = this.renderer;
+    if (how === "center") r?.reveal?.(id);
+    else (r?.ensureVisible ?? r?.reveal)?.call(r, id);
+    this.opts.onChange?.();
+  }
+
+  ensureVisible(): void {
+    this.renderer?.ensureVisible?.(this.current);
+  }
+
+  setMapLayout(layout: MapLayout, dir?: Direction): void {
+    const ms = this.mapState;
+    if (layout === ms.layout && (dir === undefined || dir === ms.dir)) return;
+    ms.layout = layout;
+    if (dir !== undefined) ms.dir = dir;
+    ms.zoom = NaN;
+    this.saveMapState();
+    if (this.mode !== "map") this.setMode("map");
+    else this.render();
     this.opts.onChange?.();
   }
 
@@ -341,10 +385,16 @@ export class FlowController implements FlowHost {
     await MarkdownRenderer.render(this.app, md, el, this.chartPath, this.component);
   }
 
-  openNote(id: string, newTab: boolean): void {
+  openNote(id: string, where: NoteTarget = "auto"): void {
+    const panel = this.opts.notePanel;
+    if ((where === "auto" || where === "panel") && panel) {
+      if (id !== this.current) this.select(id);
+      panel.open(id);
+      return;
+    }
     const f = this.noteFile(id);
     if (f) {
-      void this.plugin.openInMainWindow(f, newTab);
+      void this.plugin.openInMainWindow(f, where === "tab");
       return;
     }
     const n = this.chart.nodes[id];
@@ -370,7 +420,7 @@ export class FlowController implements FlowHost {
       if (out === "skipped") new Notice("This node already has a note.");
       else {
         new Notice(out === "created" ? "BetterNote created." : "Linked the existing note with that name.");
-        if (open) this.openNote(id, true);
+        if (open) this.openNote(id, "auto");
       }
     } catch (e) {
       new Notice(`Couldn't create the note: ${(e as Error)?.message ?? e}`);
@@ -424,9 +474,10 @@ export class FlowController implements FlowHost {
     if (parentId) add("Edit arrow label…", "tag", () => void this.editEdgeLabel(parentId, id));
 
     menu.addSeparator();
+    if (this.hasNotePanel) add("Show note in side panel", "panel-right", () => this.openNote(id, "panel"));
     if (this.noteFile(id)) {
-      add("Open note", "file-text", () => this.openNote(id, false));
-      add("Open note in new tab", "file-plus-2", () => this.openNote(id, true));
+      add("Open note in main window", "file-text", () => this.openNote(id, "main"));
+      add("Open note in new tab", "file-plus-2", () => this.openNote(id, "tab"));
     }
     add(n.note ? "Link another note…" : "Link note…", "link", () => void this.linkNote(id));
     if (n.note) add("Unlink note", "unlink", () => this.mutate((c) => { delete c.nodes[id].note; }));

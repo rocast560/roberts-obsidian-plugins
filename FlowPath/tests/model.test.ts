@@ -72,7 +72,7 @@ describe("model", () => {
     expect(fsp.parent.get(x1.id)).toBe(f.root);
     expect(fsp.parent.get(y1.id)).toBe(x1.id);
     for (const dir of ["TB", "LR"] as const) {
-      const l = layoutChart(c, { dir, collapsed: new Set() });
+      const l = layoutChart(c, { layout: "flow", dir, collapsed: new Set() });
       expect(l.nodes.size).toBe(5);
       const boxes = [...l.nodes.values()];
       for (let i = 0; i < boxes.length; i++)
@@ -86,7 +86,7 @@ describe("model", () => {
     // sequence spine: steps share a column, options never overlap anything
     const s = chartFromOutline("- S1\n  - a\n  - b\n    - b1\n- S2\n  - c\n- S3\n", "T", "sequence");
     for (const dir of ["TB", "LR"] as const) {
-      const l = layoutChart(s, { dir, collapsed: new Set() });
+      const l = layoutChart(s, { layout: "flow", dir, collapsed: new Set() });
       const boxes = [...l.nodes.values()];
       for (let i = 0; i < boxes.length; i++)
         for (let j = i + 1; j < boxes.length; j++) {
@@ -98,7 +98,7 @@ describe("model", () => {
       expect(new Set(steps.map((n) => n[key])).size).toBe(1);
       expect(Math.min(...boxes.map((b) => Math.min(b.x, b.y)))).toBeGreaterThanOrEqual(0);
     }
-    const col = layoutChart(c, { dir: "TB", collapsed: new Set([a.id]) });
+    const col = layoutChart(c, { layout: "flow", dir: "TB", collapsed: new Set([a.id]) });
     expect(col.nodes.size).toBe(3);
     expect(col.nodes.get(a.id)!.hiddenKids).toBe(2);
   });

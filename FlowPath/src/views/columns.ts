@@ -1,7 +1,7 @@
 // Columns view: Finder-style columns along the path to the current node.
 import type { FlowHost, FlowRenderer } from "../host";
 import { childrenOf, pathTo } from "../model";
-import { bindNode, colorClass, doneMark, edgePill, icon, Keys, noteButton, prepareRoot, releaseRoot } from "./common";
+import { bindNode, colorClass, doneMark, edgePill, icon, Keys, noteButton, noteTarget, prepareRoot, releaseRoot } from "./common";
 
 export class ColumnsRenderer implements FlowRenderer {
   private el?: HTMLElement;
@@ -79,7 +79,7 @@ export class ColumnsRenderer implements FlowRenderer {
     const open = acts.createEl("button", { cls: "fp-btn" + (cur.note ? " fp-btn-primary" : " fp-btn-quiet") });
     icon(open, cur.note ? "file-text" : "link");
     open.createSpan({ text: cur.note ? host.noteName(cur.id) ?? "Open note" : "Link a note" });
-    open.addEventListener("click", (e) => host.openNote(cur.id, e.ctrlKey || e.metaKey));
+    open.addEventListener("click", (e) => host.openNote(cur.id, cur.note ? noteTarget(e) : "auto"));
     const done = acts.createEl("button", { cls: "fp-btn" + (cur.done ? " is-on" : "") });
     icon(done, "check");
     done.createSpan({ text: cur.done ? "Done" : "Mark done" });

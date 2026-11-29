@@ -39,3 +39,21 @@ export type ViewMode = "map" | "focus" | "outline" | "columns";
 export const VIEW_MODES: ViewMode[] = ["map", "focus", "outline", "columns"];
 
 export type Direction = "TB" | "LR";
+
+/**
+ * How the map view arranges the hierarchy.
+ * tree: classic tidy tree (dir TB = top-down, LR = left-to-right).
+ * indented: file-explorer style, one row per node.
+ * mindmap: start node in the middle, branches to both sides.
+ * radial: start node in the centre, each level on a ring.
+ * flow: "next…" steps on a spine with their options beside it (dir TB/LR).
+ */
+export type MapLayout = "tree" | "indented" | "mindmap" | "radial" | "flow";
+export const MAP_LAYOUTS: MapLayout[] = ["tree", "indented", "mindmap", "radial", "flow"];
+
+/**
+ * Where a node's note opens.
+ * auto: the window's side panel when there is one, else the main window.
+ * panel: the side panel. main: the main Obsidian window (reuse a tab). tab: a new tab in the main window.
+ */
+export type NoteTarget = "auto" | "panel" | "main" | "tab";

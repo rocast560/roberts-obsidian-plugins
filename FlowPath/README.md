@@ -16,16 +16,37 @@ If a `.flowpath` file ever fails to parse (say you hand-edited it), FlowPath sho
 
 Same chart, different ways to look at it. Switch with the buttons in the toolbar or `Alt+1` to `Alt+4`.
 
-- **Map**: the whole chart as a diagram. Pan, zoom, collapse branches, switch between top-down and left-right.
+- **Map**: the whole chart as a diagram. Pan, zoom, collapse branches, and pick a layout (below).
 - **Focus**: one node at a time, with its description, a preview of its note and its options as big buttons. This is the one for actually following a path.
 - **Outline**: an expandable tree.
 - **Columns**: a Miller-columns browser, like Finder. Pick an option and the next column opens to its right.
 
 The toolbar shows a clickable breadcrumb from the start node to where you are, plus back and forward. Zoom out by clicking a crumb, work down by clicking options.
 
+## map layouts
+
+The layout button in the toolbar (or `l` in the map) arranges the same chart in different ways:
+
+- **Tree**: a normal top-down tree, each step above its options. This is the default.
+- **Tree, sideways**: the same tree from left to right.
+- **Indented**: one row per step with tree lines, like a file explorer. Good for long titles.
+- **Mind map**: the start in the middle, branches out to both sides.
+- **Radial**: the start in the centre, one ring per level.
+- **Flow** and **Flow, sideways**: "next phase" steps run down (or across) a spine and each step's options sit beside it.
+
+Links that aren't part of the tree (loops back, a second parent) are drawn dashed with an arrow. Each chart remembers its layout, zoom and collapsed branches. Right-click empty space in the map for the same layout menu and "Fit chart".
+
+## note panel
+
+Double-click a node, click its note icon or press `Enter`, and its note opens in a panel on the right side of the chart window, as a normal Obsidian editor with live preview. While the panel is open it follows you: click another node and the panel shows that node's note. Drag its left edge to resize it.
+
+The panel header has the step's title and where it sits in the chart, plus buttons to mark it done, switch between editing and reading, open the note in the main window, the node menu, and close (`Esc`). Under the note is a "Next" row with the step's options, so you can read a note and click straight on to the next step. A step without a note gets "Create BetterNote" and "Link existing note…" buttons instead.
+
+Links inside the panel stay inside the chart: a link to another step's note selects that step, and any other link opens in the main window. `Ctrl`/`Cmd`+click a node's note icon (or press `Shift+Enter`) to skip the panel and open the note in a new tab of the main window. `n` toggles the panel, and the window remembers whether it was open.
+
 ## separate window and node links
 
-By default a chart opens in its own pop-out window, so the note you're reading stays where it is. Opening a node opens (or reuses) that window and lands on the node. A node's linked note always opens in the main window, never inside the chart window. To get a normal tab instead, right-click and pick "Open in new tab" (see right-click menus below), or turn off the "Open charts in a separate window" setting.
+By default a chart opens in its own pop-out window, so the note you're reading stays where it is. Opening a node opens (or reuses) that window and lands on the node. Notes open in the window's note panel; "Open note in main window" and "Open note in new tab" (right-click a node) put them in the main window instead. To get the chart in a normal tab, right-click and pick "Open in new tab" (see right-click menus below), or turn off the "Open charts in a separate window" setting.
 
 Every node has "Copy link to node". The link is a normal markdown link whose target is `obsidian://flowpath?...`, and in a note it renders as a small chip. Click it, in reading view or live preview, and the chart window jumps to that node. From there you can zoom out or work your way down.
 
@@ -69,7 +90,7 @@ FlowPath never deletes notes. Deleting a node only removes it from the chart.
 - New flow chart from selected list: turns a nested list into a chart, either as steps in order or as options, and drops an embed under the list. The list itself is untouched.
 - Insert link to flow node
 - Embed flow chart
-- Open flow chart (also the ribbon icon)
+- Open flow chart (also the ribbon icon: a start step forking into two options, the same glyph as the logo, so chart tabs don't look like the graph view)
 - Build flow chart from this BetterNote
 
 ## right-click menus
@@ -94,6 +115,8 @@ In the chart window:
 | --- | --- |
 | `Alt+Left` / `Alt+Right` | back / forward |
 | `Alt+1` to `Alt+4` | Map, Focus, Outline, Columns |
+| `n` | show or hide the note panel |
+| `Esc` | close the note panel |
 
 Inside a view (click it first so it has focus):
 
@@ -101,24 +124,27 @@ Inside a view (click it first so it has focus):
 | --- | --- |
 | `Backspace` or `u` | go to parent |
 | `1` to `9` | pick that option |
-| `Enter` | open the node's note |
+| `Enter` | show the node's note in the panel |
+| `Shift+Enter` | open the note in a new tab of the main window |
 | `a` | add an option |
 | `F2` | rename |
 | `x` | toggle done |
+| `l` | next map layout |
 | `f` | fit the map |
 | `c` | center on the current node |
 
-Arrow keys move around in the map and outline.
+Arrow keys move around in the map (to the nearest node in that direction, whatever the layout) and the outline.
 
 ## settings
 
 - Open charts in a separate window (on)
 - Pop-out width and height (1200 x 800)
 - Default view for charts you haven't opened (map)
-- Default map direction (top to bottom)
+- Default map layout (tree)
+- Note panel shows: editor (live preview) or reading view
 - Show "Open in window" in embeds (on)
 
-Pan, zoom, collapsed branches, direction and the last view are remembered per chart.
+Pan, zoom, collapsed branches, layout and the last view are remembered per chart.
 
 ## build & deploy
 

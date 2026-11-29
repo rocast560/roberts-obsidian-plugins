@@ -2,7 +2,7 @@
 import { setIcon } from "obsidian";
 import type { FlowHost } from "../host";
 import { childrenOf, pathTo } from "../model";
-import type { FlowNode } from "../types";
+import type { FlowNode, NoteTarget } from "../types";
 
 export function colorClass(n: FlowNode): string {
   return n.color ? "fp-c-" + n.color : "";
@@ -36,13 +36,19 @@ export function pathInfo(host: FlowHost): { path: string[]; set: Set<string> } {
   return { path, set: new Set(path) };
 }
 
+/** Ctrl/Cmd opens the note in a new tab of the main window; otherwise the default place (side panel when there is one). */
+export function noteTarget(e: MouseEvent | KeyboardEvent): NoteTarget {
+  return e.ctrlKey || e.metaKey ? "tab" : "auto";
+}
+
 /** Small icon button that opens the node's note. Clicking never selects the node. */
 export function noteButton(parent: HTMLElement, host: FlowHost, node: FlowNode): HTMLElement {
   const b = icon(parent, "file-text", "fp-note-ico");
-  b.setAttr("aria-label", host.noteName(node.id) ?? node.note ?? "Open note");
+  const nm = host.noteName(node.id) ?? node.note ?? "Open note";
+  b.setAttr("aria-label", host.hasNotePanel ? `Show note: ${nm}` : nm);
   b.addEventListener("click", (e) => {
     e.stopPropagation();
-    host.openNote(node.id, e.ctrlKey || e.metaKey);
+    host.openNote(node.id, noteTarget(e));
   });
   b.addEventListener("dblclick", (e) => e.stopPropagation());
   return b;
@@ -64,7 +70,7 @@ export function bindNode(el: HTMLElement, host: FlowHost, id: string, opts: { on
   el.addEventListener("dblclick", (e) => {
     if (host.current !== id) return;
     e.preventDefault();
-    host.openNote(id, e.ctrlKey || e.metaKey);
+    host.openNote(id, noteTarget(e));
   });
   el.addEventListener("contextmenu", (e) => {
     e.preventDefault();
@@ -116,9 +122,15 @@ export class Keys {
       opts.onSelect?.(id);
     };
     const fn = (e: KeyboardEvent): void => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const t = e.target as HTMLElement | null;
       if (t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName))) return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      // Shift+Enter: the note in a new main-window tab (Obsidian's own hotkeys take Ctrl+Enter first)
+      if (e.key === "Enter" && e.shiftKey) {
+        e.preventDefault();
+        host.openNote(host.current, "tab");
+        return;
+      }
       const cur = host.current;
       if (opts.extra?.(e, cur)) {
         e.preventDefault();
@@ -131,7 +143,7 @@ export class Keys {
       let handled = true;
       if (e.key === "Backspace" || e.key === "u" || (opts.leftIsParent && e.key === "ArrowLeft")) go(parent());
       else if (/^[1-9]$/.test(e.key)) go(childrenOf(host.chart, cur)[Number(e.key) - 1]?.node.id);
-      else if (e.key === "Enter") host.openNote(cur, false);
+      else if (e.key === "Enter") host.openNote(cur, "auto");
       else if (e.key === "a") host.addOption(cur);
       else if (e.key === "F2") host.rename(cur);
       else if (e.key === "x") host.toggleDone(cur);
