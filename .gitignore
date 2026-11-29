@@ -1,1 +1,7 @@
 node_modules/
+
+# local only: pre-deploy backups of plugin builds and plugin data
+_backups/
+
+# separate repo (local fork of l1xnan/obsidian-better-export-pdf), kept out of this one
+better-export-pdf/
