@@ -1,6 +1,6 @@
 {
   "name": "flowpath",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Clickable flow charts of options, linked to BetterNotes, opened in their own window",
   "main": "main.js",
   "scripts": {

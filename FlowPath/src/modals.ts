@@ -1,6 +1,7 @@
 // Promise-returning modals. Every ask resolves to null when dismissed.
-import { FuzzySuggestModal, Modal, type App } from "obsidian";
+import { FuzzySuggestModal, Modal, setIcon, type App } from "obsidian";
 import type { OutlineMode } from "./model";
+import type { DeletePlan } from "./deletePlan";
 
 function openModal<T>(app: App, title: string, build: (m: Modal, done: (v: T | null) => void) => void): Promise<T | null> {
   return new Promise((resolve) => {
@@ -71,11 +72,65 @@ export function confirm(app: App, o: { title: string; message: string; cta: stri
     m.contentEl.createEl("p", { text: o.message });
     let box: HTMLInputElement | null = null;
     if (o.checkbox) {
-      const label = m.contentEl.createEl("label", { cls: "fp-check" });
+      const label = m.contentEl.createEl("label", { cls: "fp-modal-check" });
       box = label.createEl("input", { type: "checkbox" });
       label.createSpan({ text: o.checkbox });
     }
     buttons(m, o.cta, () => done({ checked: !!box?.checked }), () => done(null), o.danger);
+  });
+}
+
+export interface DeleteWithNotesInput {
+  /** Chart folder; listed paths are shown relative to it. */
+  baseFolder?: string;
+  nodeTitle: string;
+  trashWhere: "system" | "local";
+  plans: { single: DeletePlan; subtree?: DeletePlan };
+  brokenLinks: { single: number; subtree?: number };
+  subtreeCount: number;
+}
+
+export function deleteWithNotes(app: App, o: DeleteWithNotesInput): Promise<{ withSubtree: boolean } | null> {
+  return openModal<{ withSubtree: boolean }>(app, `Delete "${o.nodeTitle}"`, (m, done) => {
+    const where = o.trashWhere === "system" ? "the system trash" : "the vault's .trash folder";
+    const body = m.contentEl.createDiv();
+    const box: { el: HTMLInputElement | null } = { el: null };
+    // paths are shown relative to the chart's folder (full path on hover)
+    const base = o.baseFolder ? o.baseFolder.replace(/\/+$/, "") + "/" : "";
+    const short = (p: string) => (base && p.startsWith(base) ? p.slice(base.length) : p);
+    const row = (parent: HTMLElement, ico: string, path: string, extra?: string, muted = false) => {
+      const r = parent.createDiv({ cls: "fp-del-row" + (muted ? " fp-del-muted" : "") });
+      setIcon(r.createSpan({ cls: "fp-del-ico" }), ico);
+      const t = r.createSpan();
+      t.createSpan({ cls: "fp-del-path", text: short(path), attr: { title: path } });
+      if (extra) t.createSpan({ cls: "fp-del-muted", text: extra });
+    };
+    const draw = () => {
+      const sub = !!box.el?.checked && !!o.plans.subtree;
+      const plan = sub ? o.plans.subtree! : o.plans.single;
+      const broken = (sub ? o.brokenLinks.subtree : o.brokenLinks.single) ?? 0;
+      body.empty();
+      body.createEl("p", { text: `Removes the step and its arrows from this chart, and moves these to ${where} so you can restore them:` });
+      const list = body.createDiv({ cls: "fp-del-list" });
+      if (!plan.folders.length && !plan.files.length) list.createDiv({ cls: "fp-del-muted", text: "No notes will be deleted." });
+      for (const f of plan.files) row(list, "file-text", f);
+      for (const f of plan.folders) row(list, "folder", f.path + "/", ` (folder, ${f.files.length} file${f.files.length === 1 ? "" : "s"})`);
+      if (plan.kept.length) {
+        body.createDiv({ cls: "fp-del-head", text: "Kept" });
+        const kept = body.createDiv({ cls: "fp-del-list" });
+        for (const k of plan.kept) row(kept, "file-text", k.path, `: ${k.reason}`, true);
+      }
+      if (broken > 0) body.createDiv({ cls: "fp-del-warn", text: `${broken} other note${broken === 1 ? "" : "s"} link${broken === 1 ? "s" : ""} here. Those links will stop working.` });
+    };
+    if (o.subtreeCount > 0 && o.plans.subtree) {
+      const label = m.contentEl.createEl("label", { cls: "fp-modal-check" });
+      box.el = label.createEl("input", { type: "checkbox" });
+      label.createSpan({ text: `Also delete ${o.subtreeCount} option${o.subtreeCount === 1 ? "" : "s"} only reachable through it, and their notes` });
+      box.el.addEventListener("change", draw);
+      m.contentEl.insertBefore(label, body); // above the list it changes
+    }
+    draw();
+    buttons(m, "Delete", () => done({ withSubtree: !!box.el?.checked }), () => done(null), true);
   });
 }
 

@@ -155,6 +155,18 @@ export class NotePanel {
     try { this.note?.embed?.requestSave?.run?.(); } catch { /* ignore */ }
   }
 
+  /** Lets go of the shown note before its file is trashed, so a pending auto-save can't recreate it. */
+  async release(paths: string[]): Promise<void> {
+    const cur = this.noteFile?.path;
+    if (!cur || !paths.some((p) => cur === p || cur.startsWith(p + "/"))) return;
+    const embed = this.note?.embed;
+    try { embed?.requestSave?.run?.(); } catch { /* ignore */ }
+    try { await (embed as unknown as { savePromise?: Promise<unknown> } | null | undefined)?.savePromise; } catch { /* ignore */ }
+    this.clearNote();
+    this.noteKey = "";
+    this.sig = "";
+  }
+
   destroy(): void {
     if (this.destroyed) return;
     this.flush();

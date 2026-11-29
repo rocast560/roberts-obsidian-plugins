@@ -7,7 +7,8 @@ import { NODE_COLORS } from "./types";
 import { addChild, connect, deleteNode, disconnect, emptyChart, exclusiveSubtree, moveChild, parentsOf, pathTo, resolveNode, setEdgeLabel } from "./model";
 import { createRenderer } from "./views";
 import { noteBody, nodeMarkdownLink, embedBlock, truncateAtLine } from "./links";
-import { confirm, pick, promptText, promptTextArea } from "./modals";
+import { confirm, deleteWithNotes, pick, promptText, promptTextArea } from "./modals";
+import { planNoteDeletion, type NoteToDelete } from "./deletePlan";
 import { createNoteAndSave, createNotesForAll, resolveNoteFile } from "./betternotes";
 import { addLayoutItems, copyText } from "./ui";
 
@@ -20,7 +21,7 @@ export interface ControllerOptions {
   /** Called after any change of chart, current node or mode (breadcrumb, header, view state). */
   onChange?: () => void;
   /** The window's note side panel (embeds pass nothing). */
-  notePanel?: { open(id: string): void; readonly isOpen: boolean };
+  notePanel?: { open(id: string): void; readonly isOpen: boolean; release?(paths: string[]): Promise<void> };
 }
 
 export class FlowController implements FlowHost {
@@ -360,6 +361,103 @@ export class FlowController implements FlowHost {
     this.mutate((c) => { deleteNode(c, id, res.checked); });
   }
 
+  async deleteNodeAndNotes(id: string): Promise<void> {
+    if (id === this.chart.root) { new Notice("The start node can't be deleted. Set another start node first."); return; }
+    if (this.failed || this.plugin.store.isBroken(this.file)) {
+      new Notice("FlowPath: this chart file can't be read, so it's read-only until it's fixed.");
+      return;
+    }
+    const n = this.chart.nodes[id];
+    if (!n) return;
+    const app = this.app;
+    const chart = this.chart;
+    const exclusive = exclusiveSubtree(chart, id);
+    const hasSub = exclusive.length > 1;
+
+    // notes used by other charts, computed once
+    const otherKeep = new Map<string, string>();
+    for (const f of this.plugin.store.chartFiles()) {
+      if (f.path === this.file.path) continue;
+      try {
+        const other = await this.plugin.store.get(f);
+        for (const node of Object.values(other.nodes)) {
+          const nf = resolveNoteFile(app, f.path, node.note);
+          if (nf && !otherKeep.has(nf.path)) otherKeep.set(nf.path, `used by chart "${other.title}"`);
+        }
+      } catch { /* unreadable chart: nothing to protect from it */ }
+    }
+    const allFiles = app.vault.getFiles().map((f) => f.path);
+    const resolved = app.metadataCache.resolvedLinks as Record<string, Record<string, number>>;
+
+    const build = (scope: string[]) => {
+      const inScope = new Set(scope);
+      const notes: NoteToDelete[] = [];
+      for (const nid of scope) {
+        const f = this.noteFile(nid);
+        if (f) notes.push({ path: f.path, nodeTitle: chart.nodes[nid].title });
+      }
+      const keep = new Map<string, string>(otherKeep);
+      for (const node of Object.values(chart.nodes)) {
+        if (inScope.has(node.id)) continue;
+        const f = this.noteFile(node.id);
+        if (f) keep.set(f.path, `used by step "${node.title}"`);
+      }
+      const plan = planNoteDeletion({ notes, keep, allFiles });
+      const folders = plan.folders.map((x) => x.path);
+      const isDoomed = (p: string) => plan.files.includes(p) || folders.some((d) => p === d || p.startsWith(d + "/"));
+      let broken = 0;
+      for (const [src, dests] of Object.entries(resolved)) {
+        if (isDoomed(src)) continue;
+        if (Object.keys(dests).some((d) => isDoomed(d))) broken++;
+      }
+      return { plan, broken };
+    };
+
+    const single = build([id]);
+    const subtree = hasSub ? build(exclusive) : undefined;
+    const useSystem = (app.vault as unknown as { getConfig(k: string): unknown }).getConfig("trashOption") !== "local";
+    const res = await deleteWithNotes(app, {
+      nodeTitle: n.title,
+      baseFolder: this.file.parent?.path,
+      trashWhere: useSystem ? "system" : "local",
+      plans: { single: single.plan, subtree: subtree?.plan },
+      brokenLinks: { single: single.broken, subtree: subtree?.broken },
+      subtreeCount: exclusive.length - 1,
+    });
+    if (!res) return;
+    const plan = res.withSubtree && subtree ? subtree.plan : single.plan;
+
+    await this.opts.notePanel?.release?.(plan.doomedPaths);
+
+    const path = pathTo(chart, id);
+    const fallback = path.length > 1 ? path[path.length - 2] : chart.root;
+    const withSubtree = res.withSubtree && hasSub;
+    if (this.current === id || (withSubtree && exclusive.includes(this.current))) this.current = fallback;
+    if (!this.mutate((c) => { deleteNode(c, id, withSubtree); })) return;
+    this.render();
+    this.opts.onChange?.();
+
+    let moved = 0;
+    let failed = 0;
+    for (const p of [...plan.folders.map((x) => x.path), ...plan.files]) {
+      const f = app.vault.getAbstractFileByPath(p);
+      if (!f) continue;
+      try {
+        await app.vault.trash(f, useSystem);
+        moved++;
+      } catch (e) {
+        console.error("FlowPath: couldn't trash", p, e);
+        failed++;
+      }
+    }
+    const title = n.title;
+    let msg = moved || failed
+      ? `Deleted "${title}" and moved ${moved} item${moved === 1 ? "" : "s"} to the trash.`
+      : `Deleted "${title}". No notes were deleted.`;
+    if (failed) msg += ` ${failed} couldn't be moved.`;
+    new Notice(msg);
+  }
+
   // ---- notes ----
 
   noteFile(id: string): TFile | null {
@@ -513,6 +611,9 @@ export class FlowController implements FlowHost {
     menu.addSeparator();
     if (parentId && parent) add(`Remove from "${parent.title}"`, "unlink-2", () => void this.removeFromParent(parentId, id));
     if (id !== this.chart.root) menu.addItem((i) => i.setTitle("Delete node…").setIcon("trash-2").setWarning(true).onClick(() => void this.deleteFlow(id)));
+    if (id !== this.chart.root && exclusiveSubtree(this.chart, id).some((x) => this.noteFile(x))) {
+      menu.addItem((i) => i.setTitle("Delete node and note…").setIcon("trash-2").setWarning(true).onClick(() => void this.deleteNodeAndNotes(id)));
+    }
 
     menu.showAtMouseEvent(evt);
   }

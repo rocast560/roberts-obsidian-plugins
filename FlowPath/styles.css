@@ -241,7 +241,15 @@ a[href^="obsidian://flowpath"]::before {
 .fp-modal .fp-textarea { width: 100%; min-height: 180px; resize: vertical; font-family: var(--font-text); }
 .fp-modal .fp-label { display: block; margin: var(--size-4-3) 0 var(--size-4-1); font-size: var(--font-ui-small); color: var(--text-muted); }
 .fp-modal .fp-modal-desc { color: var(--text-muted); font-size: var(--font-ui-smaller); margin: var(--size-4-1) 0 0; }
-.fp-modal .fp-check { display: flex; align-items: center; gap: var(--size-4-2); margin-top: var(--size-4-2); }
+.fp-modal .fp-modal-check { display: flex; align-items: center; gap: var(--size-4-2); margin-top: var(--size-4-2); }
+.fp-modal .fp-del-list { border: 1px solid var(--background-modifier-border); border-radius: var(--radius-s); max-height: 240px; overflow: auto; padding: var(--size-4-2); margin: var(--size-4-2) 0; }
+.fp-modal .fp-del-row { display: flex; align-items: flex-start; gap: 6px; padding: 2px 0; font-size: var(--font-ui-smaller); }
+.fp-modal .fp-del-row .fp-del-ico { display: inline-flex; flex: none; margin-top: 2px; }
+.fp-modal .fp-del-row .fp-del-ico svg { width: 14px; height: 14px; }
+.fp-modal .fp-del-path { word-break: break-word; }
+.fp-modal .fp-del-muted { color: var(--text-muted); }
+.fp-modal .fp-del-head { margin: var(--size-4-2) 0 0; font-size: var(--font-ui-small); font-weight: var(--font-semibold); color: var(--text-muted); }
+.fp-modal .fp-del-warn { color: var(--text-warning); font-size: var(--font-ui-small); margin: var(--size-4-2) 0; }
 .fp-modal .fp-modal-buttons { display: flex; justify-content: flex-end; gap: var(--size-4-2); margin-top: var(--size-4-4); }
 
 /* ---- pop-out windows: no extra padding around the view ---- */

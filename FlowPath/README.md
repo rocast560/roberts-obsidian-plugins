@@ -82,7 +82,7 @@ Nodes link to notes, and I use [BetterNotes](../BetterNotes/README.md) (a folder
 
 The backlink callout is hidden from node previews.
 
-FlowPath never deletes notes. Deleting a node only removes it from the chart.
+"Delete node…" only removes the step from the chart and never touches notes. "Delete node and note…" also moves the node's note to the trash: the system trash, or the vault's .trash folder if that is your Obsidian setting. It is never a permanent delete. If the note lives in its own BetterNote folder, the whole folder goes when nothing is left in it but attachments. A note that another step or another chart still uses is kept. The dialog lists everything that will go and everything that stays before you confirm, and warns about other notes that link to what is being trashed.
 
 ## commands
 
@@ -105,7 +105,7 @@ FlowPath never deletes notes. Deleting a node only removes it from the chart.
 
 Inside a pop-out window only "Open in new tab" is offered, and it opens the chart back in the main window.
 
-Right-click in a note for "Link to a flow node…". Right-click (or the context menu) on a node for add option, connect to an existing node, rename, description, arrow label, link/unlink note, done, colour, move up/down, set as start, copy link or embed, remove from parent, and delete.
+Right-click in a note for "Link to a flow node…". Right-click (or the context menu) on a node for add option, connect to an existing node, rename, description, arrow label, link/unlink note, done, colour, move up/down, set as start, copy link or embed, remove from parent, delete, and delete node and note.
 
 ## keyboard shortcuts
 
