@@ -1,0 +1,9 @@
+{
+  "id": "linkpin",
+  "name": "LinkPin",
+  "version": "0.1.0",
+  "minAppVersion": "1.4.0",
+  "description": "Pin selected text as a link target, then turn any other selection into a link to it. Opening the link highlights the pinned words.",
+  "author": "rober",
+  "isDesktopOnly": true
+}

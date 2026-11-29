@@ -1,0 +1,32 @@
+/* ---- linkpin.css ---- */
+/* Exact pinned words on arrival. Uses the theme accent so it stands out from
+   Obsidian's own yellow paragraph flash. Underline rather than an outline so it
+   stays one continuous mark when CodeMirror splits the words into several spans. */
+.linkpin-flash {
+  background-color: hsla(var(--accent-h), var(--accent-s), var(--accent-l), 0.35);
+  text-decoration: underline 2px hsl(var(--accent-h), var(--accent-s), var(--accent-l));
+  text-underline-offset: 3px;
+  animation: linkpin-fade 4s ease-out forwards;
+}
+
+@keyframes linkpin-fade {
+  0%,
+  70% {
+    background-color: hsla(var(--accent-h), var(--accent-s), var(--accent-l), 0.35);
+    text-decoration-color: hsl(var(--accent-h), var(--accent-s), var(--accent-l));
+  }
+  100% {
+    background-color: transparent;
+    text-decoration-color: transparent;
+  }
+}
+
+/* Reading view: ::highlight only supports colours and text decoration. */
+::highlight(linkpin-flash) {
+  background-color: hsla(var(--accent-h), var(--accent-s), var(--accent-l), 0.35);
+  text-decoration: underline 2px hsl(var(--accent-h), var(--accent-s), var(--accent-l));
+}
+
+.linkpin-status {
+  cursor: pointer;
+}
